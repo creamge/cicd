@@ -1,7 +1,7 @@
 # 本地自动化部署工具 — 设计规格
 
 > 日期：2026-06-19
-> 状态：待用户审核
+> 状态：已评审修订（v3）— 修正 Options 结构体、补 build.command 执行模型、补 use_system_git 配置项、明确 history.jsonl 字段语义
 
 ## 1. 概述
 
@@ -41,6 +41,20 @@
 - 不做多服务器负载均衡/蓝绿部署
 - 不做构建缓存分布式管理
 
+### 1.5 运行前置条件
+
+本工具是"编排器"，本身不含编译器/容器引擎，以下依赖须在**运行 deploy 二进制的机器**上预装：
+
+| 依赖 | 何时需要 | 备注 |
+|------|---------|------|
+| Docker | 部署 Docker 类型项目（`mode: docker`） | 本地 `docker build` / `docker save` |
+| JDK + Maven | 部署 Java 项目 | `build.command` 中的 `mvn` 依赖 |
+| Node.js + npm | 部署 Vue 项目 | `build.command` 中的 `npm` 依赖 |
+| Python 3 | 部署 `mode: raw` 的 Python 项目 | 仅当 `build.command` 需要 pip 时 |
+| git（可选） | 启用 `git.use_system_git` 降级时 | 见 §5.1 go-git 局限说明 |
+
+> 远程服务器侧：JAR/静态部署需对应运行时（JVM/Nginx）；Docker 部署需远端装有 Docker Engine，且对部署账号的 docker 权限有约束，详见 [§6 安全模型](#6-安全模型)。
+
 ---
 
 ## 2. 项目结构
@@ -68,7 +82,7 @@ cicd/
 ├── remote/
 │   └── ssh.go                   # SSH 连接管理、远程命令执行
 ├── health/
-│   └── check.go                 # HTTP 健康检查
+│   └── check.go                 # HTTP/TCP 健康检查
 ├── deploy/
 │   └── pipeline.go              # 编排：pull→build→transfer→deploy→health
 ├── examples/
@@ -106,6 +120,7 @@ cicd/
 github:
   token: "${GITHUB_TOKEN}"          # 从环境变量读，不硬编码
   default_branch: "main"
+  use_system_git: false             # 默认用 go-git；项目依赖 LFS/submodule 时设 true 降级调用系统 git（见 §5.1）
 
 # 服务器池：定义一次，多个项目复用
 servers:
@@ -140,7 +155,9 @@ projects:
       target_dir: "/usr/share/nginx/html/vue-admin"
       nginx_reload: true
     health_check:
-      url: "http://192.168.1.100/"
+      url: "http://192.168.1.100/vue-admin/"
+      initial_delay: 2s
+      interval: 2s
       timeout: 30s
 
   # ─── Java JAR 直跑 ───
@@ -160,7 +177,9 @@ projects:
       stop_cmd: "pkill -f 'api.jar'"
     health_check:
       url: "http://192.168.1.100:8080/actuator/health"
-      timeout: 60s
+      initial_delay: 15s     # 等待 Spring Boot 启动
+      interval: 3s
+      timeout: 90s
 
   # ─── Java Docker ───
   java-api-docker:
@@ -181,7 +200,9 @@ projects:
       env: ["SPRING_PROFILES_ACTIVE=staging"]
     health_check:
       url: "http://staging.example.com:8080/actuator/health"
-      timeout: 60s
+      initial_delay: 15s
+      interval: 3s
+      timeout: 90s
 
   # ─── Python Docker ───
   python-bot:
@@ -198,6 +219,11 @@ projects:
       container_name: "python-bot"
       ports: ["5000:5000"]
       env: ["PYTHON_ENV=production"]
+    health_check:
+      type: "tcp"
+      url: "192.168.1.100:5000"
+      initial_delay: 5s
+      timeout: 30s
 
   # ─── Python 直运行 ───
   python-script:
@@ -219,14 +245,17 @@ projects:
 
 - **`${VAR}` 语法**：配置中使用环境变量占位，工具启动时展开。未设置的变量 → 启动报错，不静默用空值
 - **服务器池**：`servers` 定义一次，项目通过 `server: <name>` 引用
-- **项目级覆盖**：每个项目的 `github` 字段可覆盖全局配置
+- **项目级覆盖**：每个项目的 `github` 字段可覆盖全局配置（含 `token`、`default_branch`、`use_system_git`）
 - **type + deploy.mode 组合**：
   - `type: vue` → 无 mode，固定静态部署
   - `type: java` + `mode: jar` → JAR 直跑
   - `type: java` + `mode: docker` → Docker 部署
   - `type: python` + `mode: docker` → Docker 部署
   - `type: python` + `mode: raw` → 直运行
-- **build 字段**：所有类型都有 `build.command`（本地 shell 命令）；Docker 类型额外有 `dockerfile` + `image_name`
+- **build 字段**：
+  - 非 Docker 类型：`build.command` 必填（本地 shell 命令，如 `npm run build`、`pip install -r requirements.txt`）
+  - Docker 类型：`build.command` 可选；必填 `dockerfile` + `image_name`。默认直接 `docker build`；若镜像构建前需预处理（如先 `mvn package` 产出 jar 供 Dockerfile COPY），则在 `command` 中写明，构建器会先执行 `command` 再 `docker build`
+  - **执行模型**：`build.command` 通过系统 shell 执行——Unix 系 `sh -c "<command>"`，Windows 系 `cmd /c "<command>"`——因此支持 `&&`、管道、重定向等 shell 语法。命令的当前工作目录为项目源码根目录
 - **health_check 可选**：不配则跳过健康检查
 
 ### 3.4 配置校验
@@ -236,6 +265,7 @@ projects:
 - 服务器引用不存在（`server: xxx` 但 servers 里没有 xxx）
 - type/mode 组合非法（如 `type: vue` + `mode: docker`）
 - `${VAR}` 引用的环境变量未设置
+- Docker 类型缺失 `dockerfile` 或 `image_name`
 
 ---
 
@@ -263,6 +293,13 @@ deploy --project vue-admin
 
 每个阶段：成功打 ✓ + 耗时，失败打 ✗ + 错误详情，立即终止后续阶段。
 
+**阶段控制语义**（`--skip-*` 与 `--only` 的合并规则）：
+
+- `--only` 为正序白名单：仅执行列出的阶段（如 `--only transfer,deploy`），优先级最高
+- 未指定 `--only` 时，`--skip-pull` / `--skip-build` / `--skip-transfer` / `--skip-deploy` / `--skip-health` 各自从全流程中剔除对应阶段，可组合使用（如 `--skip-pull --skip-health`）
+- `--only` 与 `--skip-*` 同时出现：`--only` 生效，`--skip-*` 被忽略并打印 warning（避免相互矛盾）
+- `--dry-run`：仅打印**将执行的命令与传输目标**，不真正执行任何写操作（不 clone/fetch、不 build、不传输、不 deploy），用于校验配置与预演；与 `--rollback` 互斥
+
 ### 4.2 核心数据结构
 
 ```go
@@ -288,11 +325,13 @@ type DeployContext struct {
 
 // 部署选项（来自 CLI 参数）
 type Options struct {
-    Project    string
-    DryRun     bool
-    SkipBuild  bool
-    OnlyPhases []Phase         // --only 指定的阶段
-    Rollback   bool            // --rollback
+    Project        string
+    ConfigPath     string         // --config
+    DryRun         bool
+    SkipPhases     []Phase        // --skip-pull / --skip-build / --skip-transfer / --skip-deploy / --skip-health
+    OnlyPhases     []Phase        // --only 指定的阶段（优先级最高）
+    Rollback       bool           // --rollback
+    RollbackTarget string         // --to <commit|index>，空则回滚到上一成功记录
 }
 ```
 
@@ -353,9 +392,12 @@ type Deployer interface {
 
 使用 `go-git` 库（纯 Go，不依赖系统 git）：
 - 首次：`git clone` 到 `~/.deploy-cache/<project>/`
-- 后续：`git fetch` + `git checkout <branch>` + `git reset --hard origin/<branch>`
-- Token 通过 URL 注入：`https://x-access-token:<token>@github.com/<repo>.git`
+- 后续：`git fetch` + `git checkout <branch>` + `git reset --hard origin/<branch>` + **`git clean -fdx`**（清除 untracked 残留，防止上次构建产物污染本次部署）
+- **Token 认证**：通过 go-git 的 `http.BasicAuth`（`Username: "x-access-token"`、`Password: token`）传入，**绝不拼接到 URL**。原因：URL 形式的 token 会在认证失败/网络错误时被 go-git 回显到 stderr，造成泄露
+- **日志脱敏**：所有日志/错误中仓库地址一律打印为 `github.com/<repo>`（去 scheme 与 token），不出现完整 URL
 - 缓存目录复用，避免每次全量 clone
+
+> go-git 局限：对 Git LFS、submodule、超大仓库支持与性能弱于原生 git。若项目依赖 LFS/submodule，在配置中预留 `git.use_system_git: true` 开关降级调用系统 git（此时宿主需预装 git，见 §1.5）。
 
 ### 5.2 SSH 连接管理（remote/ssh.go）
 
@@ -399,16 +441,32 @@ docker stop <container> 2>/dev/null; docker rm <container> 2>/dev/null
 docker run -d --name <container> -p <ports> -e <env> <image>
 ```
 
+实现约束：
+- **进度回显**：`docker save` 输出接进度计数器，每传输约 5% 打印一次已发送字节，避免大镜像（数百 MB~GB）时长时间无反馈
+- **完整性校验**：传输完成后远端执行 `docker image inspect <image>` 确认 load 成功；失败则判定 transfer 阶段失败，不进入 deploy
+- **失败定位**：管道任一段中断（本地 save / 网络 / 远端 load）统一上报"transfer failed"，并通过 SSH 退出码区分中断发生在本地还是远端
+- **大镜像建议**：超 1 GB 或弱网环境建议改用镜像仓库（registry）推/拉而非流式管道；第一版支持流式，registry 列为未来扩展
+
 ### 5.5 健康检查（health/check.go）
 
 ```go
-func Check(ctx context.Context, url string, timeout time.Duration) error
+type HealthConfig struct {
+    Type         string        // "http"（默认）| "tcp"
+    URL          string        // http 模式为完整 URL；tcp 模式为 host:port
+    InitialDelay time.Duration // 启动后等待多久开始探测（grace），默认 0
+    Interval     time.Duration // 探测间隔，默认 2s
+    Timeout      time.Duration // 总超时（含 initial_delay），默认 30s
+    Retries      int           // 最大重试次数；0 表示仅用 timeout 兜底
+}
+
+func Check(ctx context.Context, cfg HealthConfig) error
 ```
 
-- 轮询间隔 2 秒
-- 2xx/3xx 返回 nil（成功）
-- 超时返回 error
+- 先等 `initial_delay`（解决 Java 等慢启动服务一上来就探测必失败的问题）
+- 之后按 `interval` 轮询：HTTP 模式 2xx/3xx 视为成功；TCP 模式连接建立即成功
+- `retries` 与 `timeout` 取先到者；超限返回 error
 - 不配 `health_check` 则跳过
+- **Vue 静态项目建议**：多个 vue 项目共用同一 nginx 时，`url` 应指向项目自身路径（如 `http://host/vue-admin/index.html`）或独有资源，避免共用根路径无法区分单个项目健康度
 
 ### 5.6 CLI 命令
 
@@ -417,17 +475,46 @@ deploy list                                    # 列出所有注册项目
 deploy --project <name>                        # 部署单个项目
 deploy --project <a>,<b>                       # 批量部署（顺序执行）
 deploy --project <name> --dry-run              # 预览不执行
-deploy --project <name> --skip-build           # 跳过构建
+deploy --project <name> --skip-build           # 跳过构建（也可 --skip-pull/transfer/deploy/health）
+deploy --project <name> --skip-pull --skip-health  # 组合跳过多阶段
 deploy --project <name> --only transfer,deploy # 只跑指定阶段
 deploy --project <name> --rollback             # 回滚到上一版本
+deploy --project <name> --rollback --to a1b2c3d  # 回滚到指定 commit
 deploy --config <path>                         # 指定配置文件（默认 ./deploy.yaml）
 ```
 
 ---
 
-## 6. 错误处理与回滚
+## 6. 安全模型
 
-### 6.1 错误处理分层
+部署工具持有生产服务器的 SSH 凭据与 GitHub Token，属高价值攻击面。以下为强制约束。
+
+### 6.1 凭据管理
+
+- **不硬编码**：Token、SSH 密码等敏感值一律走 `${VAR}` 环境变量展开（见 §3.3），未设置即 fatal
+- **优先私钥认证**：SSH 默认用 `ssh_key`；`password` 认证仅作兜底，启动时打印 warning
+- **缓存不含密**：`~/.deploy-cache` 与 `history.jsonl`（见 §7.2）不写入任何凭据；`deploy.yaml` 若含 `${VAR}` 以外的敏感字面量，文档提醒设置 `chmod 600`
+- **Token 日志脱敏**：见 §5.1，仓库地址打印脱敏形式，禁止回显 token
+
+### 6.2 远端 Docker 权限约束（重要）
+
+`docker save | ssh … docker load` 与 `docker run` 要求远端 SSH 用户可调用 docker。**`docker` 组等价于 root**（可通过 `docker run -v /:/host` 读写宿主根分区提权）。因此：
+
+- **首选**：远端使用 rootless docker，或为部署用户配置 docker socket 的受限访问
+- **次选**：专建部署用户，经 sudoers 白名单限定仅允许 `docker stop/rm/run/load/inspect`
+- **禁止**：将通用运维账号直接加入 `docker` 组用于自动化部署
+- `docs/usage.md` 须提供远端权限加固示例，作为 Docker 类型部署的前置 checklist
+
+### 6.3 命令执行边界
+
+- `start_cmd` / `stop_cmd` / `build.command` 属**可信配置**（由部署管理员编写），工具仍应：剔除含控制字符的配置值；执行前在日志打印完整命令（脱敏后）便于审计
+- SSH 远端命令一律非交互执行，不依赖远端 shell 的 alias / rc 注入
+
+---
+
+## 7. 错误处理与回滚
+
+### 7.1 错误处理分层
 
 | 层级 | 策略 |
 |------|------|
@@ -438,15 +525,39 @@ deploy --config <path>                         # 指定配置文件（默认 ./d
 | 部署错误（远端命令失败） | 打印远端 stderr，终止，不自动回滚 |
 | 健康检查失败 | 报警但不自动回滚，提示可手动回滚 |
 
-### 6.2 手动回滚
+### 7.2 部署历史与手动回滚
 
-- Docker 部署：部署前记录旧镜像 ID 到 `~/.deploy-cache/<project>/last-image.txt`；`--rollback` 时用旧镜像重新 run
-- JAR 部署：部署前 SFTP 备份旧 jar 为 `xxx.jar.bak`；`--rollback` 时恢复 bak 并重启
-- 静态部署：部署前备份旧目录为 `target_dir.bak`；`--rollback` 时恢复
+每次成功部署后，向 `~/.deploy-cache/<project>/history.jsonl` 追加一条记录（JSON Lines，便于追加与解析）：
+
+```json
+{"time":"2026-06-19T22:30:08+08:00","commit":"a1b2c3d","image":"sha256:...","artifact":"api.jar","status":"success","deployer":"java_docker"}
+```
+
+字段：`time`（部署时间）、`commit`（git commit sha）、`image`/`artifact`（镜像 ID 或产物名）、`status`、`deployer` 类型。该文件同时充当**部署审计日志**（何时、哪个 commit、部署了什么）。
+
+各类型记录规则：
+
+| deployer 类型 | image 字段 | artifact 字段 |
+|--------------|-----------|--------------|
+| `java_docker` / `python_docker` | 镜像 sha256 ID | 空 |
+| `java_jar` | 空 | jar 文件名（如 `api.jar`） |
+| `vue_static` | 空 | 产物目录名（如 `dist`） |
+| `python_raw` | 空 | 产物目录名（如 `python-script`） |
+
+回滚机制：
+
+- **`deploy --project <name> --rollback`**：默认回滚到 `history.jsonl` 上一条成功记录
+- **`--rollback --to <commit|index>`**：回滚到指定历史版本（按 commit sha 或历史序号）
+- Docker：按记录的 `image` 重新 `docker run`（旧镜像须仍在远端，否则提示需重新传输）
+- JAR：部署前备份旧 jar 为 `xxx.jar.bak.<timestamp>`；回滚时按历史记录恢复对应版本并重启
+- 静态：部署前备份旧目录为 `target_dir.bak.<timestamp>`；回滚同理
+- **保留策略**：默认保留最近 10 个备份与 history 记录，超出自动清理最旧，避免磁盘膨胀
+
+> 若需记录"谁"触发部署，可在配置中预留 `notify` 钩子（第一版不实现）写入触发者。
 
 ---
 
-## 7. 依赖清单
+## 8. 依赖清单
 
 | 库 | 用途 |
 |---|---|
@@ -459,28 +570,29 @@ deploy --config <path>                         # 指定配置文件（默认 ./d
 
 ---
 
-## 8. 测试策略
+## 9. 测试策略
 
 | 模块 | 测试方式 |
 |------|---------|
 | `config/` | 单元测试：YAML 解析、缺字段校验、环境变量展开 |
 | `deployer/` | 接口 mock SSHClient，测试每个类型的 Build/Transfer/Deploy |
 | `health/` | 用 `httptest` 起本地 server 测试轮询逻辑 |
-| `deploy/pipeline.go` | mock 各阶段，测试编排顺序、skip/only 逻辑、错误终止 |
-| 集成测试 | 不做（需真实服务器），留 `--dry-run` 人工验证 |
+| `deploy/pipeline.go` | mock 各阶段，测试编排顺序、skip/only 优先级（见 §4.1）、错误终止 |
+| 集成测试 | 用 [testcontainers](https://golang.testcontainers.org/) 起带 sshd 的容器做真实 SFTP / docker load 集成验证，纳入 CI |
 
 ---
 
-## 9. 交付物
+## 10. 交付物
 
 开发完成后交付：
 
 1. **可执行二进制** `deploy`（单文件，跨平台编译）
-2. **`README.md`** — 快速上手（安装、配置、部署命令）
+2. **`README.md`** — 快速上手（安装、**运行前置条件**见 §1.5、配置、部署命令）
 3. **`docs/usage.md`** — 详细使用文档：
    - 配置字段全说明
    - 各项目类型完整配置示例
    - CLI 参数全解
+   - **远端权限加固 checklist**（docker 组提权规避，见 §6.2）
    - 故障排查 FAQ
 4. **`docs/architecture.md`** — 架构文档：
    - 整体架构图（Mermaid 格式，GitHub 可渲染）
@@ -491,7 +603,7 @@ deploy --config <path>                         # 指定配置文件（默认 ./d
 
 ---
 
-## 10. 架构图
+## 11. 架构图
 
 ```mermaid
 graph TB
@@ -510,10 +622,10 @@ graph TB
 
     subgraph PHASES["部署阶段"]
         P1["1. Pull<br/>source/git.go<br/>go-git"]
-        P2["2. Build<br/>builder.go<br/>mvn/npm/docker"]
+        P2["2. Build<br/>builder/builder.go<br/>mvn/npm/docker"]
         P3["3. Transfer<br/>transport/sftp.go<br/>pkg/sftp"]
         P4["4. Deploy<br/>deployer/*.go"]
-        P5["5. Health<br/>health/check.go<br/>HTTP 探测"]
+        P5["5. Health<br/>health/check.go<br/>HTTP/TCP 探测"]
     end
 
     subgraph DEPLOYERS["Deployer 实现 (deployer/)"]
