@@ -1,0 +1,145 @@
+package remote
+
+import (
+	"bytes"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"cicd/internal/config"
+
+	"golang.org/x/crypto/ssh"
+)
+
+// SSHClient 封装 SSH 连接
+type SSHClient struct {
+	client *ssh.Client
+}
+
+// NewClient 创建 SSH 连接
+func NewClient(server config.Server) (*SSHClient, error) {
+	port := server.Port
+	if port == 0 {
+		port = 22
+	}
+
+	var authMethods []ssh.AuthMethod
+
+	// 优先私钥认证
+	if server.SSHKey != "" {
+		keyPath := expandHome(server.SSHKey)
+		keyBytes, err := os.ReadFile(keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("read ssh key %s: %w", keyPath, err)
+		}
+		signer, err := ssh.ParsePrivateKey(keyBytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse ssh key: %w", err)
+		}
+		authMethods = append(authMethods, ssh.PublicKeys(signer))
+	}
+
+	// 密码认证作为兜底
+	if server.Password != "" {
+		authMethods = append(authMethods, ssh.Password(server.Password))
+	}
+
+	if len(authMethods) == 0 {
+		return nil, fmt.Errorf("no authentication method: set ssh_key or password")
+	}
+
+	sshConfig := &ssh.ClientConfig{
+		User:            server.User,
+		Auth:            authMethods,
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // 已知安全 debt：第一版不校验 host key（中间人风险）；生产应在远端预置 known_hosts 并改用已知 key 校验，见 docs/usage.md
+		Timeout:         30 * time.Second,
+	}
+
+	addr := net.JoinHostPort(server.Host, strconv.Itoa(port))
+	client, err := ssh.Dial("tcp", addr, sshConfig)
+	if err != nil {
+		return nil, fmt.Errorf("ssh dial %s: %w", addr, err)
+	}
+
+	return &SSHClient{client: client}, nil
+}
+
+// Run 在远端执行命令，返回 stdout
+func (c *SSHClient) Run(cmd string) (string, error) {
+	session, err := c.client.NewSession()
+	if err != nil {
+		return "", fmt.Errorf("create ssh session: %w", err)
+	}
+	defer session.Close()
+
+	var stdout, stderr bytes.Buffer
+	session.Stdout = &stdout
+	session.Stderr = &stderr
+
+	if err := session.Run(cmd); err != nil {
+		return stdout.String(), fmt.Errorf("ssh run: %w\nstderr: %s", err, stderr.String())
+	}
+
+	return stdout.String(), nil
+}
+
+// RunDetached 在远端以后台方式执行命令，确保 SSH 会话不被挂起。
+// 关键：后台进程必须重定向 stdin/stdout/stderr 并脱离会话，否则 session.Run()
+// 会一直等待 stdio pipe 关闭而永久阻塞（典型场景：start_cmd 的 "nohup ... &"）。
+// cmd 末尾的 '&' 会被自动裁掉；logPath 为空时默认 /tmp/deploy-bg.log。
+func (c *SSHClient) RunDetached(cmd, logPath string) (string, error) {
+	cmd = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(cmd), "&"))
+	if logPath == "" {
+		logPath = "/tmp/deploy-bg.log"
+	}
+	// nohup + 重定向三端 + 后台：父 shell 命令立即返回，session.Run 不阻塞
+	script := fmt.Sprintf("nohup sh -c %s </dev/null >>%s 2>&1 &", shellSingleQuote(cmd), logPath)
+	return c.Run(script)
+}
+
+// shellSingleQuote 用单引号包裹字符串并转义内部单引号（安全拼接到远端 shell 命令）
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// RunStream 在远端执行命令，stdout/stderr 实时输出到 writer
+func (c *SSHClient) RunStream(cmd string, stdout, stderr io.Writer) error {
+	session, err := c.client.NewSession()
+	if err != nil {
+		return fmt.Errorf("create ssh session: %w", err)
+	}
+	defer session.Close()
+
+	session.Stdout = stdout
+	session.Stderr = stderr
+
+	return session.Run(cmd)
+}
+
+// Close 关闭连接
+func (c *SSHClient) Close() error {
+	return c.client.Close()
+}
+
+// GetClient 返回底层 ssh.Client（供 SFTP 等使用）
+func (c *SSHClient) GetClient() *ssh.Client {
+	return c.client
+}
+
+// expandHome 展开 ~ 到 home 目录
+func expandHome(path string) string {
+	if path == "" {
+		return path
+	}
+	if path[0] == '~' {
+		home, err := os.UserHomeDir()
+		if err == nil {
+			return home + path[1:]
+		}
+	}
+	return path
+}
