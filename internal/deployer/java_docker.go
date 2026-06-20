@@ -8,7 +8,6 @@ import (
 	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/core"
-	"cicd/internal/remote"
 	"cicd/internal/transport"
 )
 
@@ -39,7 +38,7 @@ func (j *JavaDocker) Build(ctx context.Context, dc *core.DeployContext) error {
 	return nil
 }
 
-func (j *JavaDocker) Transfer(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+func (j *JavaDocker) Transfer(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	dc.Log.Info(fmt.Sprintf("docker save | ssh docker load (%s)", j.project.Build.ImageName))
 	if err := transport.DockerTransfer(j.project.Build.ImageName, ssh); err != nil {
 		return fmt.Errorf("docker transfer: %w", err)
@@ -47,7 +46,7 @@ func (j *JavaDocker) Transfer(ctx context.Context, dc *core.DeployContext, ssh *
 	return nil
 }
 
-func (j *JavaDocker) Deploy(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+func (j *JavaDocker) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	containerName := j.project.Deploy.ContainerName
 	imageName := j.project.Build.ImageName
 

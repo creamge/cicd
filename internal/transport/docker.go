@@ -10,9 +10,18 @@ import (
 	"cicd/internal/remote"
 )
 
+// DockerHost 是 docker 镜像传输所需的远端能力契约。
+// 组合了 SSHConnProvider（GetClient 用于 save|load 管道）和 CommandRunner（Run 用于 inspect 校验）。
+// *remote.SSHClient 自动满足此接口；测试可用 mock 替代。
+type DockerHost interface {
+	remote.SSHConnProvider
+	remote.CommandRunner
+}
+
 // DockerTransfer 通过 docker save → gzip（Go 标准库压缩，跨平台）→ ssh "gunzip | docker load" 传输镜像。
 // 与设计 §5.4 一致使用压缩；本地用 compress/gzip 而非外部 gzip 命令，避免依赖宿主装 gzip。
-func DockerTransfer(localImage string, sshClient *remote.SSHClient) error {
+// sshClient 需同时提供底层连接（GetClient）和流式执行（RunStream）以及命令执行（Run）。
+func DockerTransfer(localImage string, sshClient DockerHost) error {
 	// 1. 本地 docker save
 	saveCmd := exec.Command("docker", "save", localImage)
 	saveStdout, err := saveCmd.StdoutPipe()

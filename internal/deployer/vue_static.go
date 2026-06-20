@@ -8,7 +8,6 @@ import (
 	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/core"
-	"cicd/internal/remote"
 	"cicd/internal/transport"
 )
 
@@ -31,7 +30,7 @@ func (v *VueStatic) Build(ctx context.Context, dc *core.DeployContext) error {
 	return nil
 }
 
-func (v *VueStatic) Transfer(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+func (v *VueStatic) Transfer(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	// 先传到暂存目录 target_dir.new，Deploy 阶段再原子切换，
 	// 避免传输中途失败留下"半新半旧"的目录。
 	stagingDir := v.project.Deploy.TargetDir + ".new"
@@ -45,7 +44,7 @@ func (v *VueStatic) Transfer(ctx context.Context, dc *core.DeployContext, ssh *r
 	return nil
 }
 
-func (v *VueStatic) Deploy(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+func (v *VueStatic) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	targetDir := v.project.Deploy.TargetDir
 	stagingDir := targetDir + ".new"
 	// 原子切换：旧目录改名备份 → 暂存目录提升为正式目录（同分区 mv 为原子操作）

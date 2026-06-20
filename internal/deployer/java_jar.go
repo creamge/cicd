@@ -8,7 +8,6 @@ import (
 	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/core"
-	"cicd/internal/remote"
 	"cicd/internal/transport"
 )
 
@@ -30,7 +29,7 @@ func (j *JavaJar) Build(ctx context.Context, dc *core.DeployContext) error {
 	return nil
 }
 
-func (j *JavaJar) Transfer(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+func (j *JavaJar) Transfer(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	targetDir := j.project.Deploy.TargetDir
 	artifactName := filepath.Base(dc.Artifact)
 	remotePath := fmt.Sprintf("%s/%s", targetDir, artifactName)
@@ -42,7 +41,7 @@ func (j *JavaJar) Transfer(ctx context.Context, dc *core.DeployContext, ssh *rem
 	return nil
 }
 
-func (j *JavaJar) Deploy(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+func (j *JavaJar) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	targetDir := j.project.Deploy.TargetDir
 	artifactName := filepath.Base(j.project.Build.ArtifactFile)
 

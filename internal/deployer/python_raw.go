@@ -7,7 +7,6 @@ import (
 	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/core"
-	"cicd/internal/remote"
 	"cicd/internal/transport"
 )
 
@@ -29,7 +28,7 @@ func (p *PythonRaw) Build(ctx context.Context, dc *core.DeployContext) error {
 	return nil
 }
 
-func (p *PythonRaw) Transfer(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+func (p *PythonRaw) Transfer(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	targetDir := p.project.Deploy.TargetDir
 	dc.Log.Info(fmt.Sprintf("uploading source → %s", targetDir))
 	if err := transport.UploadDir(ssh, dc.WorkDir, targetDir); err != nil {
@@ -38,7 +37,7 @@ func (p *PythonRaw) Transfer(ctx context.Context, dc *core.DeployContext, ssh *r
 	return nil
 }
 
-func (p *PythonRaw) Deploy(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+func (p *PythonRaw) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	targetDir := p.project.Deploy.TargetDir
 
 	// stop 旧进程

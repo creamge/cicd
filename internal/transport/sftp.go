@@ -11,8 +11,9 @@ import (
 	"github.com/pkg/sftp"
 )
 
-// UploadFile 通过 SFTP 上传单个文件
-func UploadFile(sshClient *remote.SSHClient, localPath, remotePath string) error {
+// UploadFile 通过 SFTP 上传单个文件。
+// sshClient 只需提供底层 ssh.Client（SSHConnProvider），不依赖具体 *SSHClient。
+func UploadFile(sshClient remote.SSHConnProvider, localPath, remotePath string) error {
 	sftpClient, err := sftp.NewClient(sshClient.GetClient())
 	if err != nil {
 		return fmt.Errorf("create sftp client: %w", err)
@@ -44,8 +45,9 @@ func UploadFile(sshClient *remote.SSHClient, localPath, remotePath string) error
 	return nil
 }
 
-// UploadDir 通过 SFTP 递归上传目录
-func UploadDir(sshClient *remote.SSHClient, localDir, remoteDir string) error {
+// UploadDir 通过 SFTP 递归上传目录。
+// sshClient 只需提供底层 ssh.Client（SSHConnProvider），不依赖具体 *SSHClient。
+func UploadDir(sshClient remote.SSHConnProvider, localDir, remoteDir string) error {
 	sftpClient, err := sftp.NewClient(sshClient.GetClient())
 	if err != nil {
 		return fmt.Errorf("create sftp client: %w", err)

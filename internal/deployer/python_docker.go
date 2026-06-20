@@ -7,7 +7,6 @@ import (
 	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/core"
-	"cicd/internal/remote"
 	"cicd/internal/transport"
 )
 
@@ -37,7 +36,7 @@ func (p *PythonDocker) Build(ctx context.Context, dc *core.DeployContext) error 
 	return nil
 }
 
-func (p *PythonDocker) Transfer(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+func (p *PythonDocker) Transfer(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	dc.Log.Info(fmt.Sprintf("docker save | ssh docker load (%s)", p.project.Build.ImageName))
 	if err := transport.DockerTransfer(p.project.Build.ImageName, ssh); err != nil {
 		return fmt.Errorf("docker transfer: %w", err)
@@ -45,7 +44,7 @@ func (p *PythonDocker) Transfer(ctx context.Context, dc *core.DeployContext, ssh
 	return nil
 }
 
-func (p *PythonDocker) Deploy(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+func (p *PythonDocker) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	containerName := p.project.Deploy.ContainerName
 	imageName := p.project.Build.ImageName
 

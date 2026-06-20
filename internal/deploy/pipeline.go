@@ -12,20 +12,64 @@ import (
 	"cicd/internal/source"
 )
 
+// PullFunc 是 source.Pull 的函数签名（抽象出来便于测试注入）。
+type PullFunc func(projectName string, githubCfg config.GitHubConfig, repo, branch string) (workDir, commitSha string, err error)
+
+// SSHFactory 创建 deployer.Host（远端执行能力）。
+// 返回接口而非 *remote.SSHClient，让 pipeline 依赖抽象。
+type SSHFactory func(server config.Server) (deployer.Host, error)
+
+// HealthChecker 是 health.Check 的函数签名。
+type HealthChecker func(ctx context.Context, hc config.HealthConfig) error
+
+// Deps 封装 pipeline 的外部依赖。零值时使用生产实现。
+// 测试时可通过 WithDeps 注入 mock，避免真实网络/Git/SSH 调用。
+type Deps struct {
+	Pull       PullFunc       // 默认 source.Pull
+	NewSSH     SSHFactory     // 默认包装 remote.NewClient
+	Health     HealthChecker  // 默认 health.Check
+	NewDeployer func(config.Project) (deployer.Deployer, error) // 默认 deployer.New
+	// History 写入，默认 deployer.AppendHistory
+	AppendHistory func(project string, record deployer.HistoryRecord) error
+}
+
+// defaultDeps 返回使用真实实现（生产环境）的 Deps。
+func defaultDeps() Deps {
+	return Deps{
+		Pull:   source.Pull,
+		NewSSH: newSSHHost,
+		Health: health.Check,
+		NewDeployer: func(p config.Project) (deployer.Deployer, error) {
+			return deployer.New(p)
+		},
+		AppendHistory: deployer.AppendHistory,
+	}
+}
+
+// newSSHHost 是生产 SSH 工厂：建立真实 SSH 连接，返回满足 deployer.Host 的 *remote.SSHClient。
+func newSSHHost(server config.Server) (deployer.Host, error) {
+	return remote.NewClient(server)
+}
+
 // Run 执行部署流程。
 // 批量部署（逗号分隔多项目）采用 fail-fast：任一项目失败立即返回，后续项目不再执行。
 // 如需"失败继续 + 末尾汇总"，可在 Options 增设 ContinueOnError（未来扩展）。
 func Run(cfg *config.Config, opts Options) error {
+	return RunWithDeps(cfg, opts, defaultDeps())
+}
+
+// RunWithDeps 使用指定的依赖执行部署。测试入口。
+func RunWithDeps(cfg *config.Config, opts Options, deps Deps) error {
 	projectNames := splitComma(opts.Project)
 	for _, projName := range projectNames {
-		if err := runSingleProject(cfg, opts, projName); err != nil {
+		if err := runSingleProject(cfg, opts, projName, deps); err != nil {
 			return fmt.Errorf("project %s: %w", projName, err)
 		}
 	}
 	return nil
 }
 
-func runSingleProject(cfg *config.Config, opts Options, projName string) error {
+func runSingleProject(cfg *config.Config, opts Options, projName string, deps Deps) error {
 	project, ok := cfg.Projects[projName]
 	if !ok {
 		return fmt.Errorf("project %q not found in config", projName)
@@ -53,7 +97,7 @@ func runSingleProject(cfg *config.Config, opts Options, projName string) error {
 	}
 
 	// 创建 deployer
-	dep, err := deployer.New(project)
+	dep, err := deps.NewDeployer(project)
 	if err != nil {
 		return fmt.Errorf("create deployer: %w", err)
 	}
@@ -68,7 +112,7 @@ func runSingleProject(cfg *config.Config, opts Options, projName string) error {
 		if opts.DryRun {
 			logger.Step(PhasePull, time.Since(start), fmt.Sprintf("[dry-run] would pull %s@%s", githubCfg.Repo, githubCfg.DefaultBranch))
 		} else {
-			workDir, sha, err := source.Pull(projName, githubCfg, githubCfg.Repo, getBranch(project, githubCfg))
+			workDir, sha, err := deps.Pull(projName, githubCfg, githubCfg.Repo, getBranch(project, githubCfg))
 			if err != nil {
 				logger.StepFail(PhasePull, err.Error())
 				return err
@@ -95,15 +139,15 @@ func runSingleProject(cfg *config.Config, opts Options, projName string) error {
 
 	// 阶段 3 & 4: Transfer + Deploy（需要 SSH 连接）
 	if ShouldRun(PhaseTransfer, opts) || ShouldRun(PhaseDeploy, opts) {
-		var ssh *remote.SSHClient
+		var ssh deployer.Host
 		// dry-run 模式下不建立真实 SSH 连接，仅打印将要执行的操作
 		if !opts.DryRun {
-			c, err := remote.NewClient(server)
+			h, err := deps.NewSSH(server)
 			if err != nil {
 				return fmt.Errorf("ssh connect: %w", err)
 			}
-			defer c.Close()
-			ssh = c
+			defer h.Close()
+			ssh = h
 		}
 
 		// Transfer
@@ -141,7 +185,7 @@ func runSingleProject(cfg *config.Config, opts Options, projName string) error {
 		if opts.DryRun {
 			logger.Step(PhaseHealth, time.Since(start), "[dry-run] would check health")
 		} else {
-			if err := health.Check(ctx, *project.HealthCheck); err != nil {
+			if err := deps.Health(ctx, *project.HealthCheck); err != nil {
 				logger.StepFail(PhaseHealth, err.Error())
 				logger.Warn("health check failed — you can rollback with --rollback")
 				return err
@@ -160,7 +204,7 @@ func runSingleProject(cfg *config.Config, opts Options, projName string) error {
 		}
 		// 填充 image 或 artifact
 		fillHistoryRecord(&record, project, dc)
-		if err := deployer.AppendHistory(projName, record); err != nil {
+		if err := deps.AppendHistory(projName, record); err != nil {
 			logger.Warn(fmt.Sprintf("failed to write history: %v", err))
 		}
 	}
