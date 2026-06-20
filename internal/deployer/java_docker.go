@@ -1,0 +1,80 @@
+package deployer
+
+import (
+	"context"
+	"fmt"
+	"strings"
+
+	"cicd/internal/builder"
+	"cicd/internal/config"
+	"cicd/internal/core"
+	"cicd/internal/remote"
+	"cicd/internal/transport"
+)
+
+type JavaDocker struct {
+	project config.Project
+}
+
+func (j *JavaDocker) Build(ctx context.Context, dc *core.DeployContext) error {
+	// 1. 先执行 build.command（如 mvn package，产出 jar 供 Dockerfile COPY）
+	if j.project.Build.Command != "" {
+		dc.Log.Info(fmt.Sprintf("running pre-build: %s", j.project.Build.Command))
+		if err := builder.Run(j.project.Build.Command, dc.WorkDir); err != nil {
+			return fmt.Errorf("java docker pre-build: %w", err)
+		}
+	}
+
+	// 2. docker build
+	dc.Log.Info(fmt.Sprintf("docker build -t %s -f %s", j.project.Build.ImageName, j.project.Build.Dockerfile))
+	if err := transport.DockerBuild(
+		fmt.Sprintf("%s/%s", dc.WorkDir, j.project.Build.Dockerfile),
+		j.project.Build.ImageName,
+		dc.WorkDir,
+	); err != nil {
+		return fmt.Errorf("docker build: %w", err)
+	}
+
+	dc.Artifact = j.project.Build.ImageName
+	return nil
+}
+
+func (j *JavaDocker) Transfer(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+	dc.Log.Info(fmt.Sprintf("docker save | ssh docker load (%s)", j.project.Build.ImageName))
+	if err := transport.DockerTransfer(j.project.Build.ImageName, ssh); err != nil {
+		return fmt.Errorf("docker transfer: %w", err)
+	}
+	return nil
+}
+
+func (j *JavaDocker) Deploy(ctx context.Context, dc *core.DeployContext, ssh *remote.SSHClient) error {
+	containerName := j.project.Deploy.ContainerName
+	imageName := j.project.Build.ImageName
+
+	// stop + rm 旧容器
+	dc.Log.Info(fmt.Sprintf("stopping old container %s", containerName))
+	ssh.Run(fmt.Sprintf("docker stop %s 2>/dev/null; docker rm %s 2>/dev/null; true", containerName, containerName))
+
+	// docker run
+	runCmd := buildDockerRunCmd(containerName, imageName, j.project.Deploy)
+	dc.Log.Info(fmt.Sprintf("docker run: %s", runCmd))
+	out, err := ssh.Run(runCmd)
+	if err != nil {
+		return fmt.Errorf("docker run: %w\n%s", err, out)
+	}
+	return nil
+}
+
+// buildDockerRunCmd 构建 docker run 命令
+func buildDockerRunCmd(containerName, imageName string, deployCfg config.DeployConfig) string {
+	parts := []string{"docker", "run", "-d", "--name", containerName}
+	for _, p := range deployCfg.Ports {
+		parts = append(parts, "-p", p)
+	}
+	for _, e := range deployCfg.Env {
+		// 单引号包裹整个 KEY=VAL，防止远端 shell 对 $、空格、反引号等做二次解析
+		parts = append(parts, "-e", "'"+strings.ReplaceAll(e, "'", `'\''`)+"'")
+	}
+	parts = append(parts, imageName)
+	return strings.Join(parts, " ")
+}

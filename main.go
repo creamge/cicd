@@ -1,7 +1,7 @@
 package main
 
-import "fmt"
+import "cicd/internal/cli"
 
 func main() {
-	fmt.Println("deploy tool - starting up")
+	cli.Execute()
 }
