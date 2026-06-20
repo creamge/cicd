@@ -97,6 +97,14 @@ func ReadHistory(projectName string) ([]HistoryRecord, error) {
 
 // Rollback 执行回滚
 func Rollback(projectName, target string, project config.Project, server config.Server) error {
+	return RollbackWithHost(projectName, target, project, server, func(s config.Server) (Host, error) {
+		return remote.NewClient(s)
+	})
+}
+
+// RollbackWithHost 使用注入的 SSH 工厂执行回滚。
+// 测试入口：注入 mock Host 避免真实 SSH 连接。
+func RollbackWithHost(projectName, target string, project config.Project, server config.Server, newSSH func(config.Server) (Host, error)) error {
 	records, err := ReadHistory(projectName)
 	if err != nil {
 		return fmt.Errorf("read history for rollback: %w", err)
@@ -128,7 +136,7 @@ func Rollback(projectName, target string, project config.Project, server config.
 	}
 
 	// 根据 deployer 类型执行回滚
-	ssh, err := remote.NewClient(server)
+	ssh, err := newSSH(server)
 	if err != nil {
 		return err
 	}
