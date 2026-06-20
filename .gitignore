@@ -1,6 +1,6 @@
 # Binaries
-deploy
-deploy.exe
+/deploy
+/deploy.exe
 *.exe
 *.dll
 *.so

@@ -1,0 +1,117 @@
+# deploy.yaml — 示例配置
+# 复制此文件并修改为你自己的项目配置
+
+github:
+  token: "${GITHUB_TOKEN}"
+  default_branch: "main"
+  use_system_git: false
+
+servers:
+  prod-server:
+    host: "192.168.1.100"
+    port: 22
+    user: "deploy"
+    ssh_key: "~/.ssh/id_rsa"
+    work_dir: "/opt/apps"
+
+  staging-server:
+    host: "staging.example.com"
+    port: 22
+    user: "deploy"
+    ssh_key: "~/.ssh/id_rsa"
+    work_dir: "/opt/apps"
+
+projects:
+  vue-admin:
+    type: "vue"
+    github:
+      repo: "my-org/vue-admin"
+      branch: "main"
+    build:
+      command: "npm install && npm run build"
+      artifact_dir: "dist"
+    server: "prod-server"
+    deploy:
+      target_dir: "/usr/share/nginx/html/vue-admin"
+      nginx_reload: true
+    health_check:
+      url: "http://192.168.1.100/vue-admin/"
+      initial_delay: 2s
+      interval: 2s
+      timeout: 30s
+
+  java-api-jar:
+    type: "java"
+    github:
+      repo: "my-org/java-api"
+      branch: "main"
+    build:
+      command: "mvn clean package -DskipTests"
+      artifact_file: "target/api.jar"
+    server: "prod-server"
+    deploy:
+      mode: "jar"
+      target_dir: "/opt/apps/java-api"
+      start_cmd: "nohup java -jar api.jar --spring.profiles.active=prod &"
+      stop_cmd: "pkill -f 'api.jar'"
+    health_check:
+      url: "http://192.168.1.100:8080/actuator/health"
+      initial_delay: 15s
+      interval: 3s
+      timeout: 90s
+
+  java-api-docker:
+    type: "java"
+    github:
+      repo: "my-org/java-api"
+      branch: "develop"
+    build:
+      command: "mvn clean package -DskipTests"
+      artifact_file: "target/api.jar"
+      dockerfile: "Dockerfile"
+      image_name: "java-api:latest"
+    server: "staging-server"
+    deploy:
+      mode: "docker"
+      container_name: "java-api"
+      ports: ["8080:8080"]
+      env: ["SPRING_PROFILES_ACTIVE=staging"]
+    health_check:
+      url: "http://staging.example.com:8080/actuator/health"
+      initial_delay: 15s
+      interval: 3s
+      timeout: 90s
+
+  python-bot:
+    type: "python"
+    github:
+      repo: "my-org/python-bot"
+      branch: "main"
+    build:
+      dockerfile: "Dockerfile"
+      image_name: "python-bot:latest"
+    server: "prod-server"
+    deploy:
+      mode: "docker"
+      container_name: "python-bot"
+      ports: ["5000:5000"]
+      env: ["PYTHON_ENV=production"]
+    health_check:
+      type: "tcp"
+      url: "192.168.1.100:5000"
+      initial_delay: 5s
+      timeout: 30s
+
+  python-script:
+    type: "python"
+    github:
+      repo: "my-org/python-script"
+      branch: "main"
+    build:
+      command: "pip install -r requirements.txt"
+    server: "prod-server"
+    deploy:
+      mode: "raw"
+      target_dir: "/opt/apps/python-script"
+      start_cmd: "nohup python main.py &"
+      stop_cmd: "pkill -f 'python main.py'"

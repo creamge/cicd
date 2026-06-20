@@ -43,7 +43,8 @@ var listCmd = &cobra.Command{
 }
 
 func init() {
-	rootCmd.Flags().StringVarP(&configPath, "config", "c", "./deploy.yaml", "配置文件路径")
+	// PersistentFlags 会被所有子命令继承（如 list --config）
+	rootCmd.PersistentFlags().StringVarP(&configPath, "config", "c", "./deploy.yaml", "配置文件路径")
 	rootCmd.Flags().StringVarP(&projectName, "project", "p", "", "项目名（逗号分隔批量部署）")
 	rootCmd.Flags().BoolVar(&dryRun, "dry-run", false, "预览不执行")
 	rootCmd.Flags().StringSliceVar(&skipPhases, "skip", []string{}, "跳过阶段（pull/build/transfer/deploy/health）")
