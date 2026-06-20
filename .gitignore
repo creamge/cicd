@@ -1,0 +1,40 @@
+# Binaries
+deploy
+deploy.exe
+*.exe
+*.dll
+*.so
+*.dylib
+
+# Build output
+/dist/
+/bin/
+
+# Test coverage
+*.out
+coverage.txt
+
+# Go workspace
+go.work
+go.work.sum
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Local config with secrets (keep example, ignore real)
+deploy.local.yaml
+*.local.yaml
+
+# Deploy cache
+.deploy-cache/
+
+# Tooling internal
+.reasonix/

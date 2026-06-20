@@ -149,7 +149,10 @@ cd D:/code/cicd && git add go.mod go.sum main.go && git commit -m "chore: init g
 ```go
 package config
 
-import "time"
+import (
+	"fmt"
+	"time"
+)
 
 // Config 根配置
 type Config struct {
@@ -158,11 +161,14 @@ type Config struct {
 	Projects map[string]Project  `yaml:"projects"`
 }
 
-// GitHubConfig GitHub 全局配置（可被项目级覆盖）
+// GitHubConfig GitHub 全局配置（可被项目级覆盖）。
+// Repo / Branch 通常仅项目级使用，全局段可不填。
 type GitHubConfig struct {
 	Token         string `yaml:"token"`
 	DefaultBranch string `yaml:"default_branch"`
 	UseSystemGit  bool   `yaml:"use_system_git"`
+	Repo          string `yaml:"repo"`
+	Branch        string `yaml:"branch"`
 }
 
 // Server 远程服务器
@@ -196,24 +202,43 @@ type BuildConfig struct {
 
 // DeployConfig 部署配置
 type DeployConfig struct {
-	Mode          string   `yaml:"mode"`
-	TargetDir     string   `yaml:"target_dir"`
-	NginxReload   bool     `yaml:"nginx_reload"`
-	StartCmd      string   `yaml:"start_cmd"`
-	StopCmd       string   `yaml:"stop_cmd"`
-	ContainerName string   `yaml:"container_name"`
-	Ports         []string `yaml:"ports"`
-	Env           []string `yaml:"env"`
+	Mode           string   `yaml:"mode"`
+	TargetDir      string   `yaml:"target_dir"`
+	NginxReload    bool     `yaml:"nginx_reload"`
+	NginxReloadCmd string   `yaml:"nginx_reload_cmd"` // 自定义 reload 命令，默认 "nginx -s reload"（常需 sudo，见 docs/usage.md）
+	StartCmd       string   `yaml:"start_cmd"`
+	StopCmd        string   `yaml:"stop_cmd"`
+	ContainerName  string   `yaml:"container_name"`
+	Ports          []string `yaml:"ports"`
+	Env            []string `yaml:"env"`
+}
+
+// Duration 包装 time.Duration，使其能从 YAML 的 "30s"/"2m"/"1h" 等字符串解析。
+// yaml.v3 不会把 "30s" 自动解析成 time.Duration，必须自定义 UnmarshalYAML。
+type Duration time.Duration
+
+// UnmarshalYAML 将 "30s" 这类字符串解析为 Duration
+func (d *Duration) UnmarshalYAML(unmarshal func(interface{}) error) error {
+	var s string
+	if err := unmarshal(&s); err != nil {
+		return err
+	}
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		return fmt.Errorf("parse duration %q: %w", s, err)
+	}
+	*d = Duration(parsed)
+	return nil
 }
 
 // HealthConfig 健康检查配置
 type HealthConfig struct {
-	Type         string        `yaml:"type"`
-	URL          string        `yaml:"url"`
-	InitialDelay time.Duration `yaml:"initial_delay"`
-	Interval     time.Duration `yaml:"interval"`
-	Timeout      time.Duration `yaml:"timeout"`
-	Retries      int           `yaml:"retries"`
+	Type         string   `yaml:"type"`
+	URL          string   `yaml:"url"`
+	InitialDelay Duration `yaml:"initial_delay"`
+	Interval     Duration `yaml:"interval"`
+	Timeout      Duration `yaml:"timeout"`
+	Retries      int      `yaml:"retries"`
 }
 ```
 
@@ -352,11 +377,6 @@ func Load(path string) (*Config, error) {
 		return nil, fmt.Errorf("read config file: %w", err)
 	}
 
-	expanded := expandEnvInString(string(data))
-	if expanded == "" && len(data) > 0 {
-		// expandEnvInString 返回空且有错误时通过 panic 或 sentinel 处理
-	}
-
 	// 先展开环境变量，再解析 YAML
 	expandedData, err := expandEnv(string(data))
 	if err != nil {
@@ -393,11 +413,6 @@ func expandEnv(s string) (string, error) {
 		return "", expandErr
 	}
 	return result, nil
-}
-
-// expandEnvInString 兼容旧调用（废弃，保留避免编译错误）
-func expandEnvInString(s string) string {
-	return s
 }
 ```
 
@@ -681,6 +696,7 @@ import (
 	"net"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"cicd/internal/config"
@@ -728,7 +744,7 @@ func NewClient(server config.Server) (*SSHClient, error) {
 	sshConfig := &ssh.ClientConfig{
 		User:            server.User,
 		Auth:            authMethods,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // 第一版不校验 host key
+		HostKeyCallback: ssh.InsecureIgnoreHostKey(), // 已知安全 debt：第一版不校验 host key（中间人风险）；生产应在远端预置 known_hosts 并改用已知 key 校验，见 docs/usage.md
 		Timeout:         30 * time.Second,
 	}
 
@@ -758,6 +774,25 @@ func (c *SSHClient) Run(cmd string) (string, error) {
 	}
 
 	return stdout.String(), nil
+}
+
+// RunDetached 在远端以后台方式执行命令，确保 SSH 会话不被挂起。
+// 关键：后台进程必须重定向 stdin/stdout/stderr 并脱离会话，否则 session.Run()
+// 会一直等待 stdio pipe 关闭而永久阻塞（典型场景：start_cmd 的 "nohup ... &"）。
+// cmd 末尾的 '&' 会被自动裁掉；logPath 为空时默认 /tmp/deploy-bg.log。
+func (c *SSHClient) RunDetached(cmd, logPath string) (string, error) {
+	cmd = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(cmd), "&"))
+	if logPath == "" {
+		logPath = "/tmp/deploy-bg.log"
+	}
+	// nohup + 重定向三端 + 后台：父 shell 命令立即返回，session.Run 不阻塞
+	script := fmt.Sprintf("nohup sh -c %s </dev/null >>%s 2>&1 &", shellSingleQuote(cmd), logPath)
+	return c.Run(script)
+}
+
+// shellSingleQuote 用单引号包裹字符串并转义内部单引号（安全拼接到远端 shell 命令）
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // RunStream 在远端执行命令，stdout/stderr 实时输出到 writer
@@ -917,6 +952,11 @@ func UploadDir(sshClient *remote.SSHClient, localDir, remoteDir string) error {
 	return uploadDirRecursive(sftpClient, localDir, remoteDir)
 }
 
+// remoteJoin 拼接远端路径（强制正斜杠，远端为 Linux）
+func remoteJoin(parts ...string) string {
+	return filepath.ToSlash(filepath.Join(parts...))
+}
+
 func uploadDirRecursive(sftpClient *sftp.Client, localDir, remoteDir string) error {
 	entries, err := os.ReadDir(localDir)
 	if err != nil {
@@ -925,7 +965,7 @@ func uploadDirRecursive(sftpClient *sftp.Client, localDir, remoteDir string) err
 
 	for _, entry := range entries {
 		localPath := filepath.Join(localDir, entry.Name())
-		remotePath := filepath.ToSlash(filepath.Join(remoteDir, entry.Name()))
+		remotePath := remoteJoin(remoteDir, entry.Name())
 
 		if entry.IsDir() {
 			if err := sftpClient.MkdirAll(remotePath); err != nil {
@@ -967,54 +1007,28 @@ func uploadSingleFile(sftpClient *sftp.Client, localPath, remotePath string) err
 package transport
 
 import (
-	"os"
-	"path/filepath"
 	"testing"
 )
 
-func TestUploadDir_Structure(t *testing.T) {
-	// 此测试验证本地文件遍历逻辑
-	// 真实 SFTP 传输需要集成测试环境
-	tmpDir := t.TempDir()
+// 注：UploadFile/UploadDir 的真实 SFTP 传输依赖远端 server，
+// 由 Task 22 的 testcontainers 集成测试覆盖（起 sshd 容器真实上传并校验落盘内容）。
+// 此处仅单测可纯函数化的远端路径拼接逻辑。
 
-	// 创建测试目录结构
-	os.MkdirAll(filepath.Join(tmpDir, "subdir"), 0755)
-	os.WriteFile(filepath.Join(tmpDir, "index.html"), []byte("<h1>test</h1>"), 0644)
-	os.WriteFile(filepath.Join(tmpDir, "subdir", "app.js"), []byte("console.log(1)"), 0644)
-
-	// 验证文件存在
-	files := listFiles(t, tmpDir)
-	if !contains(files, "index.html") {
-		t.Error("missing index.html")
+func TestRemoteJoin(t *testing.T) {
+	tests := []struct {
+		parts []string
+		want  string
+	}{
+		{[]string{"/opt/apps", "web"}, "/opt/apps/web"},
+		{[]string{"/opt/apps", "web", "index.html"}, "/opt/apps/web/index.html"},
+		{[]string{"/opt/apps/", "web"}, "/opt/apps/web"}, // 去除多余分隔符
 	}
-	if !contains(files, "subdir/app.js") {
-		t.Error("missing subdir/app.js")
-	}
-}
-
-func listFiles(t *testing.T, dir string) []string {
-	t.Helper()
-	var files []string
-	filepath.Walk(dir, func(path string, info os.FileInfo, err error) error {
-		if err != nil {
-			return err
-		}
-		if !info.IsDir() {
-			rel, _ := filepath.Rel(dir, path)
-			files = append(files, filepath.ToSlash(rel))
-		}
-		return nil
-	})
-	return files
-}
-
-func contains(slice []string, s string) bool {
-	for _, v := range slice {
-		if v == s {
-			return true
+	for _, tt := range tests {
+		got := remoteJoin(tt.parts...)
+		if got != tt.want {
+			t.Errorf("remoteJoin(%v) = %q, want %q", tt.parts, got, tt.want)
 		}
 	}
-	return false
 }
 ```
 
@@ -1047,6 +1061,7 @@ package transport
 
 import (
 	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"os/exec"
@@ -1054,7 +1069,8 @@ import (
 	"cicd/internal/remote"
 )
 
-// DockerTransfer 通过 docker save | ssh docker load 管道传输镜像
+// DockerTransfer 通过 docker save → gzip（Go 标准库压缩，跨平台）→ ssh "gunzip | docker load" 传输镜像。
+// 与设计 §5.4 一致使用压缩；本地用 compress/gzip 而非外部 gzip 命令，避免依赖宿主装 gzip。
 func DockerTransfer(localImage string, sshClient *remote.SSHClient) error {
 	// 1. 本地 docker save
 	saveCmd := exec.Command("docker", "save", localImage)
@@ -1064,29 +1080,32 @@ func DockerTransfer(localImage string, sshClient *remote.SSHClient) error {
 	}
 	var saveStderr bytes.Buffer
 	saveCmd.Stderr = &saveStderr
-
 	if err := saveCmd.Start(); err != nil {
 		return fmt.Errorf("docker save start: %w", err)
 	}
 
-	// 2. SSH 远端 docker load
+	// 2. 本地 gzip 压缩 save 输出，喂给 SSH session stdin
+	pr, pw := io.Pipe()
+	go func() {
+		gz := gzip.NewWriter(pw)
+		io.Copy(gz, saveStdout)
+		gz.Close()
+		pw.Close()
+	}()
+
+	// 3. 远端 gunzip | docker load
 	session, err := sshClient.GetClient().NewSession()
 	if err != nil {
-		saveCmd.Process.Kill()
+		saveCmd.Process.Kill() // SSH 建会话失败时清理本地 save 进程
 		return fmt.Errorf("create ssh session: %w", err)
 	}
 	defer session.Close()
-
-	session.Stdin = saveStdout
+	session.Stdin = pr
 	var remoteStderr bytes.Buffer
 	session.Stderr = &remoteStderr
+	loadErr := session.Run("gunzip | docker load")
 
-	// 远端执行 gunzip | docker load（不压缩第一版，简化管道）
-	loadErr := session.Run("docker load")
-
-	// 等待 save 完成
 	saveErr := saveCmd.Wait()
-
 	if saveErr != nil {
 		return fmt.Errorf("docker save failed: %w\nstderr: %s", saveErr, saveStderr.String())
 	}
@@ -1094,12 +1113,11 @@ func DockerTransfer(localImage string, sshClient *remote.SSHClient) error {
 		return fmt.Errorf("remote docker load failed: %w\nremote stderr: %s", loadErr, remoteStderr.String())
 	}
 
-	// 3. 完整性校验：远端 inspect
+	// 4. 完整性校验：远端 inspect
 	inspectOut, err := sshClient.Run(fmt.Sprintf("docker image inspect %s", localImage))
 	if err != nil {
 		return fmt.Errorf("docker image inspect failed (load may have failed): %w\n%s", err, inspectOut)
 	}
-
 	return nil
 }
 
@@ -1153,7 +1171,9 @@ package source
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"cicd/internal/config"
 
@@ -1177,6 +1197,11 @@ func Pull(projectName string, githubCfg config.GitHubConfig, repo, branch string
 	dir, err := cacheDir(projectName)
 	if err != nil {
 		return "", "", fmt.Errorf("get cache dir: %w", err)
+	}
+
+	// use_system_git 降级：go-git 对 LFS/submodule/超大仓库支持不足时走系统 git（见 §5.1）
+	if githubCfg.UseSystemGit {
+		return pullWithSystemGit(dir, githubCfg, repo, branch)
 	}
 
 	// 获取有效 token：项目级覆盖全局
@@ -1268,6 +1293,41 @@ func Pull(projectName string, githubCfg config.GitHubConfig, repo, branch string
 	}
 
 	return dir, head.Hash().String()[:7], nil
+}
+
+// pullWithSystemGit 降级用系统 git 命令拉取（go-git 对 LFS/submodule/超大仓库支持不足时启用）。
+// token 经 URL 注入 git 子进程（仅传给子进程，不进日志）；宿主需预装 git（见 §1.5）。
+func pullWithSystemGit(dir string, githubCfg config.GitHubConfig, repo, branch string) (workDir, commitSha string, err error) {
+	authURL := fmt.Sprintf("https://x-access-token:%s@github.com/%s.git", githubCfg.Token, repo)
+	run := func(args ...string) (string, error) {
+		out, e := exec.Command("git", args...).CombinedOutput()
+		return string(out), e
+	}
+	gitDir := filepath.Join(dir, ".git")
+	if _, statErr := os.Stat(gitDir); os.IsNotExist(statErr) {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			return "", "", fmt.Errorf("mkdir cache: %w", err)
+		}
+		if out, e := run("clone", "--branch", branch, authURL, dir); e != nil {
+			return "", "", fmt.Errorf("git clone %s: %w\n%s", sanitizeRepo(repo), e, out)
+		}
+	} else {
+		for _, c := range [][]string{
+			{"-C", dir, "fetch", "origin"},
+			{"-C", dir, "checkout", branch},
+			{"-C", dir, "reset", "--hard", "origin/" + branch},
+			{"-C", dir, "clean", "-fdx"},
+		} {
+			if out, e := run(c...); e != nil {
+				return "", "", fmt.Errorf("system git %v: %w\n%s", c, e, out)
+			}
+		}
+	}
+	shaOut, e := run("-C", dir, "rev-parse", "--short", "HEAD")
+	if e != nil {
+		return "", "", fmt.Errorf("get commit sha: %w", e)
+	}
+	return dir, strings.TrimSpace(shaOut), nil
 }
 
 // sanitizeRepo 脱敏：只保留 github.com/<repo>
@@ -1478,12 +1538,12 @@ func Check(ctx context.Context, cfg config.HealthConfig) error {
 		checkType = "http"
 	}
 
-	// 默认值
-	interval := cfg.Interval
+	// 默认值（config.Duration → time.Duration）
+	interval := time.Duration(cfg.Interval)
 	if interval == 0 {
 		interval = 2 * time.Second
 	}
-	timeout := cfg.Timeout
+	timeout := time.Duration(cfg.Timeout)
 	if timeout == 0 {
 		timeout = 30 * time.Second
 	}
@@ -1491,7 +1551,7 @@ func Check(ctx context.Context, cfg config.HealthConfig) error {
 	// initial delay
 	if cfg.InitialDelay > 0 {
 		select {
-		case <-time.After(cfg.InitialDelay):
+		case <-time.After(time.Duration(cfg.InitialDelay)):
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -1857,18 +1917,37 @@ func (v *VueStatic) Build(ctx context.Context, dc *deploy.DeployContext) error {
 }
 
 func (v *VueStatic) Transfer(ctx context.Context, dc *deploy.DeployContext, ssh *remote.SSHClient) error {
-	remoteDir := v.project.Deploy.TargetDir
-	dc.Log.Info(fmt.Sprintf("uploading %s → %s", v.project.Build.ArtifactDir, remoteDir))
-	if err := transport.UploadDir(ssh, dc.Artifact, remoteDir); err != nil {
+	// 先传到暂存目录 target_dir.new，Deploy 阶段再原子切换，
+	// 避免传输中途失败留下"半新半旧"的目录。
+	stagingDir := v.project.Deploy.TargetDir + ".new"
+	dc.Log.Info(fmt.Sprintf("uploading %s → %s (staging)", v.project.Build.ArtifactDir, stagingDir))
+	if out, err := ssh.Run(fmt.Sprintf("rm -rf %s", stagingDir)); err != nil {
+		return fmt.Errorf("clear stale staging: %w\n%s", err, out)
+	}
+	if err := transport.UploadDir(ssh, dc.Artifact, stagingDir); err != nil {
 		return fmt.Errorf("vue transfer: %w", err)
 	}
 	return nil
 }
 
 func (v *VueStatic) Deploy(ctx context.Context, dc *deploy.DeployContext, ssh *remote.SSHClient) error {
+	targetDir := v.project.Deploy.TargetDir
+	stagingDir := targetDir + ".new"
+	// 原子切换：旧目录改名备份 → 暂存目录提升为正式目录（同分区 mv 为原子操作）
+	dc.Log.Info(fmt.Sprintf("swapping %s → %s", stagingDir, targetDir))
+	swapOut, err := ssh.Run(fmt.Sprintf(
+		"if [ -d %s ]; then rm -rf %s.bak; mv %s %s.bak; fi; mv %s %s",
+		targetDir, targetDir, targetDir, targetDir, stagingDir, targetDir))
+	if err != nil {
+		return fmt.Errorf("vue swap: %w\n%s", err, swapOut)
+	}
 	if v.project.Deploy.NginxReload {
-		dc.Log.Info("reloading nginx")
-		out, err := ssh.Run("nginx -s reload")
+		reloadCmd := v.project.Deploy.NginxReloadCmd
+		if reloadCmd == "" {
+			reloadCmd = "nginx -s reload"
+		}
+		dc.Log.Info(fmt.Sprintf("reloading nginx: %s", reloadCmd))
+		out, err := ssh.Run(reloadCmd)
 		if err != nil {
 			return fmt.Errorf("nginx reload: %w\n%s", err, out)
 		}
@@ -2037,12 +2116,12 @@ func (j *JavaJar) Deploy(ctx context.Context, dc *deploy.DeployContext, ssh *rem
 		ssh.Run(j.project.Deploy.StopCmd)
 	}
 
-	// start 新进程
+	// start 新进程（后台执行，避免 SSH 会话挂起，见 remote.RunDetached）
 	if j.project.Deploy.StartCmd != "" {
 		dc.Log.Info("starting new process")
-		// start_cmd 中的路径可能需要 cd 到 target_dir
 		fullCmd := fmt.Sprintf("cd %s && %s", targetDir, j.project.Deploy.StartCmd)
-		out, err := ssh.Run(fullCmd)
+		logPath := fmt.Sprintf("%s/deploy-app.log", targetDir)
+		out, err := ssh.RunDetached(fullCmd, logPath)
 		if err != nil {
 			return fmt.Errorf("java jar start: %w\n%s", err, out)
 		}
@@ -2161,7 +2240,8 @@ func buildDockerRunCmd(containerName, imageName string, deployCfg config.DeployC
 		parts = append(parts, "-p", p)
 	}
 	for _, e := range deployCfg.Env {
-		parts = append(parts, "-e", fmt.Sprintf("%q", e))
+		// 单引号包裹整个 KEY=VAL，防止远端 shell 对 $、空格、反引号等做二次解析
+		parts = append(parts, "-e", "'"+strings.ReplaceAll(e, "'", `'\''`)+"'")
 	}
 	parts = append(parts, imageName)
 	return strings.Join(parts, " ")
@@ -2177,6 +2257,7 @@ import (
 	"context"
 	"fmt"
 
+	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/deploy"
 	"cicd/internal/remote"
@@ -2188,12 +2269,12 @@ type PythonDocker struct {
 }
 
 func (p *PythonDocker) Build(ctx context.Context, dc *deploy.DeployContext) error {
-	// Python Docker 通常不需要 pre-build command
+	// 可选 pre-build command（如需在 docker build 前预处理）
 	if p.project.Build.Command != "" {
 		dc.Log.Info(fmt.Sprintf("running pre-build: %s", p.project.Build.Command))
-		// 复用 builder.Run
-		import_builder := false
-		_ = import_builder
+		if err := builder.Run(p.project.Build.Command, dc.WorkDir); err != nil {
+			return fmt.Errorf("python docker pre-build: %w", err)
+		}
 	}
 
 	dc.Log.Info(fmt.Sprintf("docker build -t %s -f %s", p.project.Build.ImageName, p.project.Build.Dockerfile))
@@ -2234,29 +2315,14 @@ func (p *PythonDocker) Deploy(ctx context.Context, dc *deploy.DeployContext, ssh
 }
 ```
 
-- [ ] **Step 3: 修复 PythonDocker 中的 pre-build（去掉占位代码，改用 builder.Run）**
-
-将 `PythonDocker.Build` 中 pre-build 部分替换为：
-
-```go
-	if p.project.Build.Command != "" {
-		dc.Log.Info(fmt.Sprintf("running pre-build: %s", p.project.Build.Command))
-		if err := builder.Run(p.project.Build.Command, dc.WorkDir); err != nil {
-			return fmt.Errorf("python docker pre-build: %w", err)
-		}
-	}
-```
-
-并在 import 块加入 `"cicd/internal/builder"`。
-
-- [ ] **Step 4: 验证编译**
+- [ ] **Step 3: 验证编译**
 
 Run: `cd D:/code/cicd && go build ./...`
 Expected: 无错误
 
-- [ ] **Step 5: 写 buildDockerRunCmd 测试**
+- [ ] **Step 4: 写 buildDockerRunCmd 测试**
 
-在 `deployer_test.go` 追加：
+在 `deployer_test.go` 追加（注意头部加 `"strings"` import）：
 
 ```go
 func TestBuildDockerRunCmd(t *testing.T) {
@@ -2267,7 +2333,6 @@ func TestBuildDockerRunCmd(t *testing.T) {
 	}
 	cmd := buildDockerRunCmd("myapp", "myapp:latest", deployCfg)
 
-	// 验证关键部分
 	if !strings.Contains(cmd, "docker run -d --name myapp") {
 		t.Errorf("missing docker run header: %s", cmd)
 	}
@@ -2277,17 +2342,18 @@ func TestBuildDockerRunCmd(t *testing.T) {
 	if !strings.Contains(cmd, "myapp:latest") {
 		t.Errorf("missing image name: %s", cmd)
 	}
+	if !strings.Contains(cmd, "-e 'ENV=prod'") {
+		t.Errorf("missing env (or wrong quoting): %s", cmd)
+	}
 }
 ```
 
-注意在 `deployer_test.go` 头部加 `"strings"` import。
-
-- [ ] **Step 6: 运行测试**
+- [ ] **Step 5: 运行测试**
 
 Run: `cd D:/code/cicd && go test ./internal/deployer/ -v`
 Expected: PASS
 
-- [ ] **Step 7: 提交**
+- [ ] **Step 6: 提交**
 
 ```bash
 cd D:/code/cicd && git add internal/deployer/ && git commit -m "feat(deployer): implement Java/Python Docker deployers with stop-rm-run"
@@ -2355,11 +2421,12 @@ func (p *PythonRaw) Deploy(ctx context.Context, dc *deploy.DeployContext, ssh *r
 		ssh.Run(p.project.Deploy.StopCmd)
 	}
 
-	// start 新进程
+	// start 新进程（后台执行，避免 SSH 会话挂起，见 remote.RunDetached）
 	if p.project.Deploy.StartCmd != "" {
 		dc.Log.Info("starting new process")
 		fullCmd := fmt.Sprintf("cd %s && %s", targetDir, p.project.Deploy.StartCmd)
-		out, err := ssh.Run(fullCmd)
+		logPath := fmt.Sprintf("%s/deploy-app.log", targetDir)
+		out, err := ssh.RunDetached(fullCmd, logPath)
 		if err != nil {
 			return fmt.Errorf("python raw start: %w\n%s", err, out)
 		}
@@ -2502,8 +2569,11 @@ func Rollback(projectName, target string, project config.Project, server config.
 
 	var targetRecord HistoryRecord
 	if target == "" {
-		// 回滚到上一条
-		targetRecord = records[len(records)-1]
+		// 回滚到"上一个版本"：history 最新一条是当前线上版本，需取倒数第二条
+		if len(records) < 2 {
+			return fmt.Errorf("no previous version to rollback (history has %d record(s))", len(records))
+		}
+		targetRecord = records[len(records)-2]
 	} else {
 		// 按 commit 或 index 查找
 		found := false
@@ -2537,24 +2607,41 @@ func Rollback(projectName, target string, project config.Project, server config.
 			return fmt.Errorf("rollback docker run: %w\n%s", err, out)
 		}
 	case "java_jar":
-		// JAR: 恢复备份
+		// JAR: 分步恢复备份并重启（避免一条命令链拼接出错）
 		targetDir := project.Deploy.TargetDir
 		artifactName := filepath.Base(project.Build.ArtifactFile)
 		bakName := fmt.Sprintf("%s.bak", artifactName)
-		_, err := ssh.Run(fmt.Sprintf("cd %s && test -f %s && cp %s %s && %s && %s",
-			targetDir, bakName, bakName, artifactName,
-			project.Deploy.StopCmd, project.Deploy.StartCmd))
-		if err != nil {
-			return fmt.Errorf("rollback jar: %w", err)
+		if project.Deploy.StopCmd != "" {
+			if _, err := ssh.Run(project.Deploy.StopCmd); err != nil {
+				return fmt.Errorf("rollback jar stop: %w", err)
+			}
+		}
+		if out, err := ssh.Run(fmt.Sprintf("test -f %s/%s && cp %s/%s %s/%s || true",
+			targetDir, bakName, targetDir, bakName, targetDir, artifactName)); err != nil {
+			return fmt.Errorf("rollback jar restore: %w\n%s", err, out)
+		}
+		if project.Deploy.StartCmd != "" {
+			fullCmd := fmt.Sprintf("cd %s && %s", targetDir, project.Deploy.StartCmd)
+			logPath := fmt.Sprintf("%s/deploy-app.log", targetDir)
+			if out, err := ssh.RunDetached(fullCmd, logPath); err != nil {
+				return fmt.Errorf("rollback jar start: %w\n%s", err, out)
+			}
 		}
 	case "vue_static":
-		// 静态: 恢复备份目录
+		// 静态: 用部署时生成的 .bak 目录恢复（原子切换的逆操作）
 		targetDir := project.Deploy.TargetDir
 		bakDir := fmt.Sprintf("%s.bak", targetDir)
-		_, err := ssh.Run(fmt.Sprintf("test -d %s && rm -rf %s && mv %s %s || true",
+		out, err := ssh.Run(fmt.Sprintf("test -d %s && rm -rf %s && mv %s %s || true",
 			bakDir, targetDir, bakDir, targetDir))
 		if err != nil {
-			return fmt.Errorf("rollback static: %w", err)
+			return fmt.Errorf("rollback static: %w\n%s", err, out)
+		}
+		if project.Deploy.NginxReload {
+			reloadCmd := project.Deploy.NginxReloadCmd
+			if reloadCmd == "" {
+				reloadCmd = "nginx -s reload"
+			}
+			ssh.Run(reloadCmd)
 		}
 	default:
 		return fmt.Errorf("rollback not implemented for deployer type %s", targetRecord.Deployer)
@@ -2608,24 +2695,15 @@ func splitLines(s string) []string {
 package deployer
 
 import (
-	"os"
-	"path/filepath"
+	"fmt"
 	"testing"
 )
 
 func TestAppendAndReadHistory(t *testing.T) {
-	// 覆盖 home 目录使缓存隔离
+	// 覆盖 home 目录使缓存隔离（t.Setenv 自动还原，并检测并行误用）
 	tmpHome := t.TempDir()
-	origHome := os.Getenv("HOME")
-	if origHome == "" {
-		origHome = os.Getenv("USERPROFILE") // Windows
-	}
-	os.Setenv("HOME", tmpHome)
-	os.Setenv("USERPROFILE", tmpHome)
-	defer func() {
-		os.Setenv("HOME", origHome)
-		os.Setenv("USERPROFILE", origHome)
-	}()
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
 
 	// 写入 3 条记录
 	for i := 0; i < 3; i++ {
@@ -2658,8 +2736,8 @@ func TestAppendAndReadHistory(t *testing.T) {
 
 func TestTrimHistory(t *testing.T) {
 	tmpHome := t.TempDir()
-	os.Setenv("HOME", tmpHome)
-	os.Setenv("USERPROFILE", tmpHome)
+	t.Setenv("HOME", tmpHome)
+	t.Setenv("USERPROFILE", tmpHome)
 
 	// 写入 15 条记录（超过保留 10 条）
 	for i := 0; i < 15; i++ {
@@ -2725,11 +2803,11 @@ import (
 	"cicd/internal/source"
 )
 
-// Run 执行部署流程
+// Run 执行部署流程。
+// 批量部署（逗号分隔多项目）采用 fail-fast：任一项目失败立即返回，后续项目不再执行。
+// 如需"失败继续 + 末尾汇总"，可在 Options 增设 ContinueOnError（未来扩展）。
 func Run(cfg *config.Config, opts Options) error {
-	// 解析项目名（支持逗号分隔批量）
 	projectNames := splitComma(opts.Project)
-
 	for _, projName := range projectNames {
 		if err := runSingleProject(cfg, opts, projName); err != nil {
 			return fmt.Errorf("project %s: %w", projName, err)
@@ -2779,16 +2857,16 @@ func runSingleProject(cfg *config.Config, opts Options, projName string) error {
 		start := time.Now()
 		logger.Info("pulling code...")
 		if opts.DryRun {
-			logger.Step(PhasePull, time.Since(start), fmt.Sprintf("[dry-run] would pull %s@%s", project.GitHub.Repo, githubCfg.DefaultBranch))
+			logger.Step(PhasePull, time.Since(start), fmt.Sprintf("[dry-run] would pull %s@%s", githubCfg.Repo, githubCfg.DefaultBranch))
 		} else {
-			workDir, sha, err := source.Pull(projName, githubCfg, project.GitHub.Repo, getBranch(project, githubCfg))
+			workDir, sha, err := source.Pull(projName, githubCfg, githubCfg.Repo, getBranch(project, githubCfg))
 			if err != nil {
 				logger.StepFail(PhasePull, err.Error())
 				return err
 			}
 			dc.WorkDir = workDir
 			commitSha = sha
-			logger.Step(PhasePull, time.Since(start), fmt.Sprintf("cloned %s@%s (%s)", project.GitHub.Repo, getBranch(project, githubCfg), commitSha))
+			logger.Step(PhasePull, time.Since(start), fmt.Sprintf("cloned %s@%s (%s)", githubCfg.Repo, getBranch(project, githubCfg), commitSha))
 		}
 	}
 
@@ -2885,6 +2963,12 @@ func mergeGithub(global, project config.GitHubConfig) config.GitHubConfig {
 	if project.DefaultBranch != "" {
 		result.DefaultBranch = project.DefaultBranch
 	}
+	if project.Repo != "" {
+		result.Repo = project.Repo
+	}
+	if project.Branch != "" {
+		result.Branch = project.Branch
+	}
 	if project.UseSystemGit {
 		result.UseSystemGit = true
 	}
@@ -2892,8 +2976,8 @@ func mergeGithub(global, project config.GitHubConfig) config.GitHubConfig {
 }
 
 func getBranch(project config.Project, githubCfg config.GitHubConfig) string {
-	if project.GitHub.DefaultBranch != "" {
-		return project.GitHub.DefaultBranch
+	if githubCfg.Branch != "" {
+		return githubCfg.Branch
 	}
 	if githubCfg.DefaultBranch != "" {
 		return githubCfg.DefaultBranch
@@ -3077,15 +3161,19 @@ var rootCmd = &cobra.Command{
 	Short: "本地自动化部署工具",
 	Long:  "从 GitHub 拉取代码 → 本地构建 → 传输 → 部署 → 健康检查",
 	Run: func(cmd *cobra.Command, args []string) {
-		if len(args) > 0 && args[0] == "list" {
-			listProjects()
-			return
-		}
 		if projectName == "" {
 			cmd.Help()
 			os.Exit(1)
 		}
 		runDeploy()
+	},
+}
+
+var listCmd = &cobra.Command{
+	Use:   "list",
+	Short: "列出所有已注册项目",
+	Run: func(cmd *cobra.Command, args []string) {
+		listProjects()
 	},
 }
 
@@ -3097,6 +3185,7 @@ func init() {
 	rootCmd.Flags().StringSliceVar(&onlyPhases, "only", []string{}, "只执行指定阶段")
 	rootCmd.Flags().BoolVar(&rollback, "rollback", false, "回滚到上一版本")
 	rootCmd.Flags().StringVar(&rollbackTo, "to", "", "回滚到指定 commit 或历史序号")
+	rootCmd.AddCommand(listCmd)
 }
 
 // Execute 执行 CLI
@@ -3205,7 +3294,7 @@ cd D:/code/cicd && git add internal/cli/ main.go && git commit -m "feat(cli): ad
 
 - [ ] **Step 1: 写示例配置**
 
-`examples/deploy.yaml`（从 spec §3.2 复制完整示例）:
+`examples/deploy.yaml`（与 spec §3.2 保持一致；spec 更新需同步此处，反之亦然）:
 
 ```yaml
 # deploy.yaml — 示例配置
@@ -3482,6 +3571,33 @@ deploy ALL=(root) NOPASSWD: /usr/bin/docker stop, /usr/bin/docker rm, /usr/bin/d
 
 不要将通用运维账号直接加入 `docker` 组用于自动化部署。
 
+## nginx reload 权限
+
+Vue 静态部署会执行 `nginx -s reload`（或 `deploy.nginx_reload_cmd` 指定的命令），该命令需要 nginx master 权限，普通 deploy 用户通常无权执行。两种方案：
+
+**方案 A（推荐）：自定义 reload 命令 + sudoers 白名单**
+
+配置：
+
+```yaml
+deploy:
+  nginx_reload: true
+  nginx_reload_cmd: "sudo /usr/sbin/nginx -s reload"
+```
+
+sudoers：
+
+```bash
+# /etc/sudoers.d/deploy-nginx
+deploy ALL=(root) NOPASSWD: /usr/sbin/nginx -s reload
+```
+
+**方案 B**：将 nginx 配置目录的写权限 + reload 委托给 deploy 用户所属组。
+
+## SSH host key 校验（已知 debt）
+
+第一版 SSH 连接使用 `InsecureIgnoreHostKey`，**不校验远端 host key，存在中间人攻击风险**。生产环境加固：在运行 deploy 的机器上预先 `ssh-keyscan <host> >> ~/.ssh/known_hosts`，并在 `remote/ssh.go` 中将 `HostKeyCallback` 改为 `ssh.FixedHostKey(...)` 或 `knownhosts.New(...)`。
+
 ## 故障排查 FAQ
 
 ### Q: `${GITHUB_TOKEN}` 报错未设置？
@@ -3657,6 +3773,165 @@ cd D:/code/cicd && git add -A && git commit -m "chore: final build verification 
 
 ---
 
+### Task 22: 集成测试（testcontainers，覆盖 SSH/SFTP/RunDetached）
+
+**Files:**
+- Create: `internal/remote/integration_test.go`
+- Modify: `go.mod`（加 testcontainers 依赖）
+
+**Interfaces:**
+- Consumes: `remote.SSHClient`（Task 6）、`transport.UploadDir`（Task 7）
+- Rationale: 设计 §9 要求用 testcontainers 起 sshd 容器做真实集成验证。SSH `Run`/`RunDetached`、SFTP 上传是单元测试无法覆盖的外部交互路径，也是"后台命令挂起 SSH 会话"这类问题唯一能被逼出的地方。
+
+- [ ] **Step 1: 添加 testcontainers 依赖**
+
+Run:
+```bash
+cd D:/code/cicd && go get github.com/testcontainers/testcontainers-go && go mod tidy
+```
+Expected: go.mod 出现 testcontainers 依赖
+
+> 集成测试需本机装有 Docker（testcontainers 通过 Docker 起容器）。CI 中需 Docker-in-Docker 或挂载 docker socket。
+
+- [ ] **Step 2: 写集成测试（带 `integration` 构建标签，普通 `go test ./...` 不跑）**
+
+`internal/remote/integration_test.go`:
+
+```go
+//go:build integration
+
+package remote
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"cicd/internal/config"
+	"cicd/internal/transport"
+
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/wait"
+)
+
+// startSSHD 起一个带密码认证的 sshd 容器，返回可用的 Server 配置与清理函数
+func startSSHD(t *testing.T) (config.Server, func()) {
+	t.Helper()
+	ctx := context.Background()
+	req := testcontainers.ContainerRequest{
+		Image:        "lscr.io/linuxserver/openssh-server:latest",
+		ExposedPorts: []string{"2222/tcp"},
+		Env: map[string]string{
+			"PASSWORD_ACCESS": "true",
+			"USER_NAME":       "deploy",
+			"USER_PASSWORD":   "testpass",
+			"PUID":            "1000",
+			"PGID":            "1000",
+		},
+		WaitingFor: wait.ForLog("sshd is up").WithStartupTimeout(60 * time.Second),
+	}
+	c, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: req, Started: true,
+	})
+	if err != nil {
+		t.Skipf("skip integration test (cannot start container, is Docker available?): %v", err)
+	}
+	host, _ := c.Host(ctx)
+	port, _ := c.MappedPort(ctx, "2222/tcp")
+	srv := config.Server{Host: host, Port: port.Int(), User: "deploy", Password: "testpass"}
+	return srv, func() { c.Terminate(ctx) }
+}
+
+func TestIntegration_SSHRun(t *testing.T) {
+	srv, cleanup := startSSHD(t)
+	defer cleanup()
+
+	client, err := NewClient(srv)
+	if err != nil {
+		t.Fatalf("ssh connect: %v", err)
+	}
+	defer client.Close()
+
+	out, err := client.Run("echo hello-integration")
+	if err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	if strings.TrimSpace(out) != "hello-integration" {
+		t.Errorf("unexpected output: %q", out)
+	}
+}
+
+func TestIntegration_RunDetached_DoesNotBlock(t *testing.T) {
+	// 回归测试：后台命令不得阻塞 SSH 会话（设计评估头号陷阱）
+	srv, cleanup := startSSHD(t)
+	defer cleanup()
+
+	client, err := NewClient(srv)
+	if err != nil {
+		t.Fatalf("ssh connect: %v", err)
+	}
+	defer client.Close()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := client.RunDetached("sleep 30", "/tmp/bg.log")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("RunDetached returned error: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RunDetached blocked > 10s — SSH session hung on backgrounded command")
+	}
+}
+
+func TestIntegration_SFTPUploadDir(t *testing.T) {
+	srv, cleanup := startSSHD(t)
+	defer cleanup()
+
+	client, err := NewClient(srv)
+	if err != nil {
+		t.Fatalf("ssh connect: %v", err)
+	}
+	defer client.Close()
+
+	localDir := t.TempDir()
+	os.WriteFile(filepath.Join(localDir, "index.html"), []byte("<h1>hi</h1>"), 0644)
+	os.MkdirAll(filepath.Join(localDir, "assets"), 0755)
+	os.WriteFile(filepath.Join(localDir, "assets", "app.js"), []byte("console.log(1)"), 0644)
+
+	if err := transport.UploadDir(client, localDir, "/app/deployed"); err != nil {
+		t.Fatalf("upload: %v", err)
+	}
+
+	out, err := client.Run("cat /app/deployed/index.html && cat /app/deployed/assets/app.js")
+	if err != nil {
+		t.Fatalf("verify: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "<h1>hi</h1>") || !strings.Contains(out, "console.log(1)") {
+		t.Errorf("uploaded content mismatch: %s", out)
+	}
+}
+```
+
+- [ ] **Step 3: 运行集成测试**
+
+Run: `cd D:/code/cicd && go test -tags=integration ./internal/remote/ -v`
+Expected: 3 个集成测试 PASS（无 Docker 环境则 `t.Skip` 跳过，不阻断 `go test ./...`）
+
+- [ ] **Step 4: 提交**
+
+```bash
+cd D:/code/cicd && git add internal/remote/integration_test.go go.mod go.sum && git commit -m "test(remote): add testcontainers integration tests for SSH/SFTP/RunDetached"
+```
+
+---
+
 ## Self-Review
 
 ### Spec Coverage
@@ -3664,7 +3939,7 @@ cd D:/code/cicd && git add -A && git commit -m "chore: final build verification 
 | Spec 章节 | 对应 Task |
 |-----------|-----------|
 | §1 概述/技术选型 | Task 1 (go.mod 依赖) |
-| §2 项目结构 | Task 1-19 (按结构创建) |
+| §2 项目结构 | Task 1-22 (按结构创建) |
 | §3 配置文件设计 | Task 2 (types), Task 3-4 (load + env + validate) |
 | §4 部署流程编排 | Task 5 (types), Task 18 (pipeline), Task 19 (CLI) |
 | §5.1 Git 拉取 | Task 9 |
@@ -3676,18 +3951,28 @@ cd D:/code/cicd && git add -A && git commit -m "chore: final build verification 
 | §6 安全模型 | Task 3 (env vars), Task 9 (token 脱敏), Task 6 (SSH key), docs (权限加固) |
 | §7 错误处理与回滚 | Task 17 (history + rollback), Task 18 (pipeline 错误终止) |
 | §8 依赖清单 | Task 1 |
-| §9 测试策略 | 每个 Task 都有 TDD 测试 |
+| §9 测试策略 | 各 Task 单元测试 + Task 22 testcontainers 集成测试 |
 | §10 交付物 | Task 20 (README + usage + architecture + examples) |
 | §11 架构图 | Task 20 (architecture.md 含 Mermaid) |
 
 ### Placeholder Scan
 
-无 TBD/TODO。所有代码步骤含完整实现。
+本轮修订已清理：Task 3 `expandEnvInString` 死代码与空占位 if；Task 15 `PythonDocker` 的 `import_builder` 占位垃圾（合并进正确实现）。当前所有代码步骤含完整实现，无 TBD/TODO。
 
 ### Type Consistency
 
 - `Deployer` 接口在 Task 12 定义，Task 13-16 实现，签名一致
 - `DeployContext` 在 Task 5 定义，所有 deployer 和 pipeline 使用一致
 - `Options` 在 Task 5 定义，Task 18-19 使用一致
-- `config.Server` / `config.Project` 在 Task 2 定义，全链路使用一致
-- `remote.SSHClient.Run()` 签名在 Task 6 定义，Task 7/8/13-16/17 调用一致
+- `config.GitHubConfig` 含 `Repo`/`Branch`（Task 2），pipeline 经 `mergeGithub` 合并后统一用 `githubCfg.Repo` / `getBranch()`
+- `config.HealthConfig` 使用自定义 `config.Duration` 以支持 YAML `"30s"`（Task 2），`health.Check` 内部转 `time.Duration`
+- `config.DeployConfig.NginxReloadCmd`（Task 2）默认 `nginx -s reload`，vue_static 部署与回滚均尊重该值
+- `remote.SSHClient.Run()` / `RunDetached()` 在 Task 6 定义，Task 7/8/13-17 调用一致
+
+### Known Debt（已记录，生产上线前评估）
+
+- **SSH host key 不校验**：Task 6 用 `ssh.InsecureIgnoreHostKey()`，存在中间人风险；加固方式见 `docs/usage.md`。
+- **nginx reload 需提权**：deploy 用户默认无权 reload nginx，需 sudoers 白名单或 `deploy.nginx_reload_cmd`，见 `docs/usage.md`。
+- **远端 docker 权限**：`docker` 组等价于 root，加固（rootless / sudoers 白名单）见 `docs/usage.md`。
+- **批量部署 fail-fast**：多项目顺序执行，任一失败即中止；暂无"失败继续 + 末尾汇总"。
+- **回滚依赖备份/镜像仍在位**：JAR/静态回滚需 `.bak` 存在；Docker 回滚需旧镜像仍在远端 docker。

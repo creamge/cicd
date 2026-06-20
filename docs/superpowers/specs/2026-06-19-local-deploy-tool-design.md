@@ -1,7 +1,7 @@
 # 本地自动化部署工具 — 设计规格
 
 > 日期：2026-06-19
-> 状态：已评审修订（v3）— 修正 Options 结构体、补 build.command 执行模型、补 use_system_git 配置项、明确 history.jsonl 字段语义
+> 状态：已评审修订（v4）— 与实现计划双向同步：补 RunDetached、原子切换、nginx_reload_cmd、config.Duration、回滚取倒数第二条语义
 
 ## 1. 概述
 
@@ -256,6 +256,7 @@ projects:
   - 非 Docker 类型：`build.command` 必填（本地 shell 命令，如 `npm run build`、`pip install -r requirements.txt`）
   - Docker 类型：`build.command` 可选；必填 `dockerfile` + `image_name`。默认直接 `docker build`；若镜像构建前需预处理（如先 `mvn package` 产出 jar 供 Dockerfile COPY），则在 `command` 中写明，构建器会先执行 `command` 再 `docker build`
   - **执行模型**：`build.command` 通过系统 shell 执行——Unix 系 `sh -c "<command>"`，Windows 系 `cmd /c "<command>"`——因此支持 `&&`、管道、重定向等 shell 语法。命令的当前工作目录为项目源码根目录
+- **deploy 字段**：`mode`（jar/docker/raw）、`target_dir`、`start_cmd`/`stop_cmd`（jar/raw，由工具经 `RunDetached` 后台化执行，见 §5.2）、`container_name`/`ports`/`env`（docker）、`nginx_reload` + 可选 `nginx_reload_cmd`（vue，默认 `nginx -s reload`，常需 sudo，见 §6.2）
 - **health_check 可选**：不配则跳过健康检查
 
 ### 3.4 配置校验
@@ -407,13 +408,15 @@ type SSHClient struct {
 }
 
 func NewClient(server config.Server) (*SSHClient, error)
-func (c *SSHClient) Run(cmd string) (string, error)
+func (c *SSHClient) Run(cmd string) (string, error)                  // 前台命令，等待结束
+func (c *SSHClient) RunDetached(cmd, logPath string) (string, error) // 后台命令，重定向三端后立即返回
 func (c *SSHClient) Close() error
 ```
 
 - 优先私钥认证（`ssh_key`），其次密码认证（`password`）
 - 一个部署任务一个连接，用完即关
 - 私钥路径支持 `~` 展开
+- **后台命令必须走 `RunDetached`**：`start_cmd`/`stop_cmd` 等后台进程经它执行——内部以 `nohup sh -c '<cmd>' </dev/null >><log> 2>&1 &` 重定向三端并脱离会话。若用 `Run()`，后台进程会持有 stdio pipe 导致会话永久阻塞
 
 ### 5.3 SFTP 传输（transport/sftp.go）
 
@@ -425,6 +428,7 @@ func UploadFile(ssh *remote.SSHClient, localPath, remotePath string) error
 - 用 `pkg/sftp` 库（基于 SSH 通道）
 - 传目录时递归，保持目录结构
 - 传前先在远端 `mkdir -p` 确保目录存在
+- **原子部署**：静态目录类传输先上传到 `<target>.new` 暂存目录，部署阶段再 `mv` 旧目录为 `.bak`、`mv .new → target` 完成原子切换（同分区 mv 原子），避免传输中途失败留下"半新半旧"
 
 ### 5.4 Docker 镜像传输
 
@@ -466,6 +470,7 @@ func Check(ctx context.Context, cfg HealthConfig) error
 - 之后按 `interval` 轮询：HTTP 模式 2xx/3xx 视为成功；TCP 模式连接建立即成功
 - `retries` 与 `timeout` 取先到者；超限返回 error
 - 不配 `health_check` 则跳过
+- **Duration 字段类型**：`initial_delay`/`interval`/`timeout` 在 Go 侧用自定义 `config.Duration`（实现 `UnmarshalYAML`），故配置可直接写 `30s`/`2m`/`1h`，内部转 `time.Duration` 使用
 - **Vue 静态项目建议**：多个 vue 项目共用同一 nginx 时，`url` 应指向项目自身路径（如 `http://host/vue-admin/index.html`）或独有资源，避免共用根路径无法区分单个项目健康度
 
 ### 5.6 CLI 命令
@@ -546,7 +551,7 @@ deploy --config <path>                         # 指定配置文件（默认 ./d
 
 回滚机制：
 
-- **`deploy --project <name> --rollback`**：默认回滚到 `history.jsonl` 上一条成功记录
+- **`deploy --project <name> --rollback`**：默认回滚到上一版本，即 `history.jsonl` 倒数第二条记录（最新一条是当前线上版本）；JAR/静态回滚分步执行（stop → 恢复 `.bak` → start），避免单条命令链拼接出错
 - **`--rollback --to <commit|index>`**：回滚到指定历史版本（按 commit sha 或历史序号）
 - Docker：按记录的 `image` 重新 `docker run`（旧镜像须仍在远端，否则提示需重新传输）
 - JAR：部署前备份旧 jar 为 `xxx.jar.bak.<timestamp>`；回滚时按历史记录恢复对应版本并重启
