@@ -8,6 +8,7 @@ import (
 	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/core"
+	"cicd/internal/remote"
 	"cicd/internal/transport"
 )
 
@@ -49,10 +50,11 @@ func (j *JavaDocker) Transfer(ctx context.Context, dc *core.DeployContext, ssh H
 func (j *JavaDocker) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	containerName := j.project.Deploy.ContainerName
 	imageName := j.project.Build.ImageName
+	qName := remote.ShellSingleQuote(containerName)
 
 	// stop + rm 旧容器
 	dc.Log.Info(fmt.Sprintf("stopping old container %s", containerName))
-	ssh.Run(fmt.Sprintf("docker stop %s 2>/dev/null; docker rm %s 2>/dev/null; true", containerName, containerName))
+	ssh.Run(fmt.Sprintf("docker stop %s 2>/dev/null; docker rm %s 2>/dev/null; true", qName, qName))
 
 	// docker run
 	runCmd := buildDockerRunCmd(containerName, imageName, j.project.Deploy)
@@ -71,8 +73,8 @@ func buildDockerRunCmd(containerName, imageName string, deployCfg config.DeployC
 		parts = append(parts, "-p", p)
 	}
 	for _, e := range deployCfg.Env {
-		// 单引号包裹整个 KEY=VAL，防止远端 shell 对 $、空格、反引号等做二次解析
-		parts = append(parts, "-e", "'"+strings.ReplaceAll(e, "'", `'\''`)+"'")
+		// 复用 remote.ShellSingleQuote 包裹整个 KEY=VAL，防止远端 shell 对 $、空格、反引号等做二次解析
+		parts = append(parts, "-e", remote.ShellSingleQuote(e))
 	}
 	parts = append(parts, imageName)
 	return strings.Join(parts, " ")

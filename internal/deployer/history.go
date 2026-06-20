@@ -146,7 +146,8 @@ func RollbackWithHost(projectName, target string, project config.Project, server
 	case "java_docker", "python_docker":
 		// Docker: 重新 run 旧镜像
 		containerName := project.Deploy.ContainerName
-		ssh.Run(fmt.Sprintf("docker stop %s 2>/dev/null; docker rm %s 2>/dev/null; true", containerName, containerName))
+		qName := remote.ShellSingleQuote(containerName)
+		ssh.Run(fmt.Sprintf("docker stop %s 2>/dev/null; docker rm %s 2>/dev/null; true", qName, qName))
 		runCmd := buildDockerRunCmd(containerName, targetRecord.Image, project.Deploy)
 		out, err := ssh.Run(runCmd)
 		if err != nil {
@@ -157,13 +158,16 @@ func RollbackWithHost(projectName, target string, project config.Project, server
 		targetDir := project.Deploy.TargetDir
 		artifactName := filepath.Base(project.Build.ArtifactFile)
 		bakName := fmt.Sprintf("%s.bak", artifactName)
+		qTarget := remote.ShellSingleQuote(targetDir)
+		qArtifact := remote.ShellSingleQuote(artifactName)
+		qBak := remote.ShellSingleQuote(bakName)
 		if project.Deploy.StopCmd != "" {
 			if _, err := ssh.Run(project.Deploy.StopCmd); err != nil {
 				return fmt.Errorf("rollback jar stop: %w", err)
 			}
 		}
-		if out, err := ssh.Run(fmt.Sprintf("test -f %s/%s && cp %s/%s %s/%s || true",
-			targetDir, bakName, targetDir, bakName, targetDir, artifactName)); err != nil {
+		if out, err := ssh.Run(fmt.Sprintf("test -f %s/%s && mv %s/%s %s/%s || true",
+			qTarget, qBak, qTarget, qBak, qTarget, qArtifact)); err != nil {
 			return fmt.Errorf("rollback jar restore: %w\n%s", err, out)
 		}
 		if project.Deploy.StartCmd != "" {
@@ -177,8 +181,10 @@ func RollbackWithHost(projectName, target string, project config.Project, server
 		// 静态: 用部署时生成的 .bak 目录恢复（原子切换的逆操作）
 		targetDir := project.Deploy.TargetDir
 		bakDir := fmt.Sprintf("%s.bak", targetDir)
+		qTarget := remote.ShellSingleQuote(targetDir)
+		qBak := remote.ShellSingleQuote(bakDir)
 		out, err := ssh.Run(fmt.Sprintf("test -d %s && rm -rf %s && mv %s %s || true",
-			bakDir, targetDir, bakDir, targetDir))
+			qBak, qTarget, qBak, qTarget))
 		if err != nil {
 			return fmt.Errorf("rollback static: %w\n%s", err, out)
 		}

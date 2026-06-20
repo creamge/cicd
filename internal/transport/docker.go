@@ -38,9 +38,16 @@ func DockerTransfer(localImage string, sshClient DockerHost) error {
 	pr, pw := io.Pipe()
 	go func() {
 		gz := gzip.NewWriter(pw)
-		io.Copy(gz, saveStdout)
-		gz.Close()
-		pw.Close()
+		_, copyErr := io.Copy(gz, saveStdout)
+		closeErr := gz.Close()
+		// 传播错误：通过 pipe 的 CloseWithError 让远端 session.Run 感知到流中断
+		if copyErr != nil {
+			pw.CloseWithError(fmt.Errorf("docker save read: %w", copyErr))
+		} else if closeErr != nil {
+			pw.CloseWithError(fmt.Errorf("gzip close: %w", closeErr))
+		} else {
+			pw.Close()
+		}
 	}()
 
 	// 3. 远端 gunzip | docker load

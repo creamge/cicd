@@ -97,12 +97,13 @@ func (c *SSHClient) RunDetached(cmd, logPath string) (string, error) {
 		logPath = "/tmp/deploy-bg.log"
 	}
 	// nohup + 重定向三端 + 后台：父 shell 命令立即返回，session.Run 不阻塞
-	script := fmt.Sprintf("nohup sh -c %s </dev/null >>%s 2>&1 &", shellSingleQuote(cmd), logPath)
+	script := fmt.Sprintf("nohup sh -c %s </dev/null >>%s 2>&1 &", ShellSingleQuote(cmd), ShellSingleQuote(logPath))
 	return c.Run(script)
 }
 
-// shellSingleQuote 用单引号包裹字符串并转义内部单引号（安全拼接到远端 shell 命令）
-func shellSingleQuote(s string) string {
+// ShellSingleQuote 用单引号包裹字符串并转义内部单引号（安全拼接到远端 shell 命令）。
+// 导出供 deployer 等外部包使用，确保所有拼入 shell 命令的配置值都经过转义。
+func ShellSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 

@@ -127,19 +127,26 @@ func Pull(projectName string, githubCfg config.GitHubConfig, repo, branch string
 }
 
 // pullWithSystemGit 降级用系统 git 命令拉取（go-git 对 LFS/submodule/超大仓库支持不足时启用）。
-// token 经 URL 注入 git 子进程（仅传给子进程，不进日志）；宿主需预装 git（见 §1.5）。
+// token 通过 git -c http.extraHeader 注入，绝不拼接到 URL 中，避免 token 泄露到进程列表和日志。
+// 宿主需预装 git（见 §1.5）。
 func pullWithSystemGit(dir string, githubCfg config.GitHubConfig, repo, branch string) (workDir, commitSha string, err error) {
-	authURL := fmt.Sprintf("https://x-access-token:%s@github.com/%s.git", githubCfg.Token, repo)
+	repoURL := fmt.Sprintf("https://github.com/%s.git", repo)
+	authHeader := fmt.Sprintf("http.extraHeader=Authorization: Bearer %s", githubCfg.Token)
+
+	// run 执行 git 命令，自动注入认证 header
 	run := func(args ...string) (string, error) {
-		out, e := exec.Command("git", args...).CombinedOutput()
-		return string(out), e
+		fullArgs := append([]string{"-c", authHeader}, args...)
+		out, e := exec.Command("git", fullArgs...).CombinedOutput()
+		// 脱敏输出：防止 git 错误消息中包含 token
+		return sanitizeOutput(string(out), githubCfg.Token), e
 	}
+
 	gitDir := filepath.Join(dir, ".git")
 	if _, statErr := os.Stat(gitDir); os.IsNotExist(statErr) {
 		if err := os.MkdirAll(dir, 0755); err != nil {
 			return "", "", fmt.Errorf("mkdir cache: %w", err)
 		}
-		if out, e := run("clone", "--branch", branch, authURL, dir); e != nil {
+		if out, e := run("clone", "--branch", branch, repoURL, dir); e != nil {
 			return "", "", fmt.Errorf("git clone %s: %w\n%s", sanitizeRepo(repo), e, out)
 		}
 	} else {
@@ -159,6 +166,14 @@ func pullWithSystemGit(dir string, githubCfg config.GitHubConfig, repo, branch s
 		return "", "", fmt.Errorf("get commit sha: %w", e)
 	}
 	return dir, strings.TrimSpace(shaOut), nil
+}
+
+// sanitizeOutput 从 git 输出中移除 token，防止泄露到日志
+func sanitizeOutput(out, token string) string {
+	if token == "" {
+		return out
+	}
+	return strings.ReplaceAll(out, token, "***")
 }
 
 // sanitizeRepo 脱敏：只保留 github.com/<repo>

@@ -43,7 +43,9 @@ func (p *PythonRaw) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host
 	// stop 旧进程
 	if p.project.Deploy.StopCmd != "" {
 		dc.Log.Info("stopping old process")
-		ssh.Run(p.project.Deploy.StopCmd)
+		if out, err := ssh.Run(p.project.Deploy.StopCmd); err != nil {
+			dc.Log.Warn(fmt.Sprintf("stop command failed (continuing): %v\n%s", err, out))
+		}
 	}
 
 	// start 新进程（后台执行，避免 SSH 会话挂起，见 remote.RunDetached）

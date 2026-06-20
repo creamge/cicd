@@ -7,6 +7,7 @@ import (
 	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/core"
+	"cicd/internal/remote"
 	"cicd/internal/transport"
 )
 
@@ -47,9 +48,10 @@ func (p *PythonDocker) Transfer(ctx context.Context, dc *core.DeployContext, ssh
 func (p *PythonDocker) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	containerName := p.project.Deploy.ContainerName
 	imageName := p.project.Build.ImageName
+	qName := remote.ShellSingleQuote(containerName)
 
 	dc.Log.Info(fmt.Sprintf("stopping old container %s", containerName))
-	ssh.Run(fmt.Sprintf("docker stop %s 2>/dev/null; docker rm %s 2>/dev/null; true", containerName, containerName))
+	ssh.Run(fmt.Sprintf("docker stop %s 2>/dev/null; docker rm %s 2>/dev/null; true", qName, qName))
 
 	runCmd := buildDockerRunCmd(containerName, imageName, p.project.Deploy)
 	dc.Log.Info(fmt.Sprintf("docker run: %s", runCmd))

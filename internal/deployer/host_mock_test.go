@@ -17,9 +17,14 @@ import (
 // 它记录所有 Run/RunDetached 收到的命令，便于断言 deployer 构造的远程命令是否正确。
 type testHost struct {
 	mu        sync.Mutex
-	commands  []string // 按顺序记录所有命令（Run 和 RunDetached，后者带 "DETACHED:" 前缀）
-	responses map[string]response
+	commands  []string       // 按顺序记录所有命令（Run 和 RunDetached，后者带 "DETACHED:" 前缀）
+	responses []responseRule // 有序匹配规则，第一个命中的生效
 	closed    bool
+}
+
+type responseRule struct {
+	substr string
+	resp   response
 }
 
 type response struct {
@@ -28,14 +33,14 @@ type response struct {
 }
 
 func newTestHost() *testHost {
-	return &testHost{responses: make(map[string]response)}
+	return &testHost{}
 }
 
-// On 设置匹配子串的返回值（子串命中即返回）。
+// On 设置匹配子串的返回值（按添加顺序匹配，第一个命中的生效）。
 func (h *testHost) On(substr string, out string, err error) *testHost {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	h.responses[substr] = response{out, err}
+	h.responses = append(h.responses, responseRule{substr: substr, resp: response{out, err}})
 	return h
 }
 
@@ -43,9 +48,9 @@ func (h *testHost) Run(cmd string) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.commands = append(h.commands, cmd)
-	for substr, r := range h.responses {
-		if containsSub(cmd, substr) {
-			return r.out, r.err
+	for _, rule := range h.responses {
+		if containsSub(cmd, rule.substr) {
+			return rule.resp.out, rule.resp.err
 		}
 	}
 	return "", nil
@@ -56,9 +61,9 @@ func (h *testHost) RunDetached(cmd, logPath string) (string, error) {
 	defer h.mu.Unlock()
 	full := "DETACHED[" + logPath + "]:" + cmd
 	h.commands = append(h.commands, full)
-	for substr, r := range h.responses {
-		if containsSub(cmd, substr) {
-			return r.out, r.err
+	for _, rule := range h.responses {
+		if containsSub(cmd, rule.substr) {
+			return rule.resp.out, rule.resp.err
 		}
 	}
 	return "", nil
@@ -216,7 +221,7 @@ func TestJavaDocker_DeployCommands(t *testing.T) {
 	if len(cmds) != 2 {
 		t.Fatalf("expected 2 commands (stop+rm, run), got %d: %v", len(cmds), cmds)
 	}
-	if !containsSub(cmds[0], "docker stop myapi") || !containsSub(cmds[0], "docker rm myapi") {
+	if !containsSub(cmds[0], "docker stop") || !containsSub(cmds[0], "docker rm") {
 		t.Errorf("cmd[0] should be stop+rm, got: %s", cmds[0])
 	}
 	if !containsSub(cmds[1], "docker run -d") || !containsSub(cmds[1], "--name myapi") || !containsSub(cmds[1], "myapi:latest") {

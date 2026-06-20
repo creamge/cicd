@@ -8,6 +8,7 @@ import (
 	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/core"
+	"cicd/internal/remote"
 	"cicd/internal/transport"
 )
 
@@ -44,17 +45,21 @@ func (j *JavaJar) Transfer(ctx context.Context, dc *core.DeployContext, ssh Host
 func (j *JavaJar) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	targetDir := j.project.Deploy.TargetDir
 	artifactName := filepath.Base(j.project.Build.ArtifactFile)
+	qTarget := remote.ShellSingleQuote(targetDir)
+	qArtifact := remote.ShellSingleQuote(artifactName)
+	qBak := remote.ShellSingleQuote(artifactName + ".bak")
 
 	// 备份旧 jar
-	bakName := fmt.Sprintf("%s.bak", artifactName)
 	dc.Log.Info(fmt.Sprintf("backing up old %s", artifactName))
 	ssh.Run(fmt.Sprintf("test -f %s/%s && mv %s/%s %s/%s || true",
-		targetDir, artifactName, targetDir, artifactName, targetDir, bakName))
+		qTarget, qArtifact, qTarget, qArtifact, qTarget, qBak))
 
 	// stop 旧进程
 	if j.project.Deploy.StopCmd != "" {
 		dc.Log.Info("stopping old process")
-		ssh.Run(j.project.Deploy.StopCmd)
+		if out, err := ssh.Run(j.project.Deploy.StopCmd); err != nil {
+			dc.Log.Warn(fmt.Sprintf("stop command failed (continuing): %v\n%s", err, out))
+		}
 	}
 
 	// start 新进程（后台执行，避免 SSH 会话挂起，见 remote.RunDetached）

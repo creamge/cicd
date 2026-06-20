@@ -54,9 +54,9 @@ func TestShellSingleQuote(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := shellSingleQuote(tt.input)
+			got := ShellSingleQuote(tt.input)
 			if got != tt.want {
-				t.Errorf("shellSingleQuote(%q) = %q, want %q", tt.input, got, tt.want)
+				t.Errorf("ShellSingleQuote(%q) = %q, want %q", tt.input, got, tt.want)
 			}
 		})
 	}
