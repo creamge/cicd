@@ -112,6 +112,10 @@ func listProjects() {
 		if mode == "" {
 			mode = "static"
 		}
-		fmt.Printf("  %-20s type=%-8s mode=%-8s server=%s\n", name, proj.Type, mode, proj.Server)
+		sourceInfo := ""
+		if proj.LocalPath != "" {
+			sourceInfo = fmt.Sprintf(" local=%s", proj.LocalPath)
+		}
+		fmt.Printf("  %-20s type=%-8s mode=%-8s server=%s%s\n", name, proj.Type, mode, proj.Server, sourceInfo)
 	}
 }

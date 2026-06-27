@@ -38,3 +38,4 @@ deploy.local.yaml
 
 # Tooling internal
 .reasonix/
+.deploy.yaml

@@ -1,0 +1,107 @@
+# examples/deploy-local-java.yaml — 本地 Java 项目部署模板
+#
+# 适用场景：本地已有 Java 代码，直接构建并部署到远程服务器
+# 复制此文件为 deploy.yaml 后修改 ★ 标记的配置项即可
+#
+# 标记说明：
+#   ★ = 必须修改（根据你的实际情况填写）
+#   ☆ = 可选修改（一般保持默认即可）
+#   无标记 = 通常不需要改
+
+# ============================================================
+# 第一部分：服务器
+# ============================================================
+servers:
+  prod: # ☆ 服务器别名（自定义，下面 projects.server 引用此名称）
+    host: "192.168.1.100"                        # ★ 服务器 IP 或域名
+    port: 22                                     # SSH 端口，默认 22
+    user: "deploy"                               # ★ SSH 登录用户名
+    # 认证方式二选一：
+    ssh_key: "~/.ssh/id_rsa"                     # ★ 方式一：密钥登录（推荐）
+    # password: "${SSH_PASSWORD}"                # ★ 方式二：密码登录（用环境变量引用，避免明文）
+    work_dir: "/opt/apps"                        # ☆ 远端工作目录，工具会自动创建
+
+# ============================================================
+# 第二部分：项目
+# ============================================================
+projects:
+
+  # ----------------------------------------------------------
+  # 示例 1：本地 Java 项目 → JAR 部署
+  # ----------------------------------------------------------
+  my-java-app:
+    type: "java"                                 # 项目类型
+
+    # ---- 源码 ----
+    local_path: "/home/user/projects/my-app"     # ★ 本地项目根目录（有 local_path 时不需要 github 段）
+
+    # ---- 构建 ----
+    build:
+      command: "mvn clean package -DskipTests"   # ★ 构建命令（工作目录为 local_path）
+      artifact_file: "target/app-1.0.0.jar"      # ★ 构建产物路径（相对于 local_path）
+
+    # ---- 目标服务器 ----
+    server: "prod"                               # ★ 引用上面 servers 中定义的别名
+
+    # ---- 部署 ----
+    deploy:
+      mode: "jar"                                # java 部署模式：jar 或 docker
+
+      target_dir: "/opt/apps/my-java-app"        # ☆ 远端存放 jar 的目录（工具自动创建）
+
+      start_cmd: >-                              # ☆ 启动命令（后台运行）
+        nohup java -Xms256m -Xmx512m
+        -jar app-1.0.0.jar
+        --spring.profiles.active=prod &
+      stop_cmd: "pkill -f 'app-1.0.0.jar'"       # ☆ 停止旧进程命令
+
+      # ---- 反向代理（可选，不需要可删掉整个 reverse_proxy 块）----
+      reverse_proxy:
+        type: "nginx"                            # nginx 或 caddy（caddy 自动管理 SSL 证书）
+        domain: "api.example.com"                # ★ 域名
+        backend_port: 8080                       # 后端服务监听端口
+        required: false                          # false = nginx 未装或配置失败时不阻断部署
+
+    # ---- 健康检查（可选，不需要可删掉）----
+    health_check:
+      url: "http://192.168.1.100:8080/actuator/health"
+      # ★ 健康检查 URL（与 host 保持一致）
+      initial_delay: 15s                         # 服务启动后等待时间（Spring Boot 建议 15s+）
+      interval: 3s                               # 探测间隔
+      timeout: 90s                               # 总超时
+
+  # ----------------------------------------------------------
+  # 示例 2：本地 Java 项目 → Docker 部署
+  # ----------------------------------------------------------
+  my-java-docker:
+    type: "java"
+    local_path: "/home/user/projects/my-app"
+
+    build:
+      command: "mvn clean package -DskipTests"
+      artifact_file: "target/app-1.0.0.jar"
+      dockerfile: "Dockerfile"                   # ★ Dockerfile 路径（相对于 local_path）
+      image_name: "my-java-app:latest"           # ★ Docker 镜像名
+
+    server: "prod"
+
+    deploy:
+      mode: "docker"
+      container_name: "my-java-app"              # ☆ 容器名
+      ports: # 端口映射（宿主机:容器）
+        - "8080:8080"
+      env: # 环境变量（传入容器）
+        - "SPRING_PROFILES_ACTIVE=prod"
+        - "JAVA_OPTS=-Xms256m -Xmx512m"
+
+      reverse_proxy:
+        type: "caddy"                            # 使用 Caddy（自动管理 HTTPS 证书）
+        domain: "api.example.com"                # ★ 域名
+        backend_port: 8080
+        required: false
+
+    health_check:
+      url: "http://192.168.1.100:8080/actuator/health"
+      initial_delay: 15s
+      interval: 3s
+      timeout: 90s

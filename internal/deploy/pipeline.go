@@ -8,6 +8,7 @@ import (
 	"cicd/internal/config"
 	"cicd/internal/deployer"
 	"cicd/internal/health"
+	"cicd/internal/proxy"
 	"cicd/internal/remote"
 	"cicd/internal/source"
 )
@@ -108,18 +109,34 @@ func runSingleProject(cfg *config.Config, opts Options, projName string, deps De
 	var commitSha string
 	if ShouldRun(PhasePull, opts) {
 		start := time.Now()
-		logger.Info("pulling code...")
-		if opts.DryRun {
-			logger.Step(PhasePull, time.Since(start), fmt.Sprintf("[dry-run] would pull %s@%s", githubCfg.Repo, githubCfg.DefaultBranch))
-		} else {
-			workDir, sha, err := deps.Pull(projName, githubCfg, githubCfg.Repo, getBranch(project, githubCfg))
-			if err != nil {
-				logger.StepFail(PhasePull, err.Error())
-				return err
+		if project.LocalPath != "" {
+			// 本地项目：直接解析路径，跳过 git clone
+			logger.Info("using local path...")
+			if opts.DryRun {
+				logger.Step(PhasePull, time.Since(start), fmt.Sprintf("[dry-run] would use local path: %s", project.LocalPath))
+			} else {
+				workDir, err := source.LocalWorkDir(project.LocalPath)
+				if err != nil {
+					logger.StepFail(PhasePull, err.Error())
+					return err
+				}
+				dc.WorkDir = workDir
+				logger.Step(PhasePull, time.Since(start), fmt.Sprintf("using local path: %s", workDir))
 			}
-			dc.WorkDir = workDir
-			commitSha = sha
-			logger.Step(PhasePull, time.Since(start), fmt.Sprintf("cloned %s@%s (%s)", githubCfg.Repo, getBranch(project, githubCfg), commitSha))
+		} else {
+			logger.Info("pulling code...")
+			if opts.DryRun {
+				logger.Step(PhasePull, time.Since(start), fmt.Sprintf("[dry-run] would pull %s@%s", githubCfg.Repo, githubCfg.DefaultBranch))
+			} else {
+				workDir, sha, err := deps.Pull(projName, githubCfg, githubCfg.Repo, getBranch(project, githubCfg))
+				if err != nil {
+					logger.StepFail(PhasePull, err.Error())
+					return err
+				}
+				dc.WorkDir = workDir
+				commitSha = sha
+				logger.Step(PhasePull, time.Since(start), fmt.Sprintf("cloned %s@%s (%s)", githubCfg.Repo, getBranch(project, githubCfg), commitSha))
+			}
 		}
 	}
 
@@ -148,6 +165,10 @@ func runSingleProject(cfg *config.Config, opts Options, projName string, deps De
 			}
 			defer h.Close()
 			ssh = h
+
+			// 探测远端 OS
+			dc.RemoteOS = remote.DetectOS(ssh.Run)
+			logger.Info(fmt.Sprintf("remote OS: %s", dc.RemoteOS))
 		}
 
 		// Transfer
@@ -173,6 +194,23 @@ func runSingleProject(cfg *config.Config, opts Options, projName string, deps De
 				if err := dep.Deploy(ctx, dc, ssh); err != nil {
 					logger.StepFail(PhaseDeploy, err.Error())
 					return err
+				}
+				// 反向代理 / 静态站点配置
+				if rp := project.Deploy.ReverseProxy; rp != nil {
+					proxStart := time.Now()
+					proxyType := rp.Type
+					logger.Info(fmt.Sprintf("configuring %s proxy for %s...", proxyType, rp.Domain))
+					if err := proxy.Setup(ssh.Run, *rp, project.Deploy, dc.RemoteOS); err != nil {
+						// required 默认 true：失败终止部署；显式设为 false 则仅警告
+						if rp.Required != nil && !*rp.Required {
+							logger.Warn(fmt.Sprintf("proxy setup failed (non-required): %v", err))
+						} else {
+							logger.StepFail(PhaseDeploy, fmt.Sprintf("proxy setup failed: %v", err))
+							return fmt.Errorf("proxy setup: %w", err)
+						}
+					} else {
+						logger.Info(fmt.Sprintf("%s proxy configured for %s (%.1fs)", proxyType, rp.Domain, time.Since(proxStart).Seconds()))
+					}
 				}
 				logger.Step(PhaseDeploy, time.Since(start), "deploy completed")
 			}

@@ -32,6 +32,7 @@ type DeployContext struct {
 	ProjectName string
 	WorkDir     string // 本地缓存目录（git clone 的位置）
 	Artifact    string // 构建产物路径
+	RemoteOS    string // 远端操作系统: "linux" 或 "windows"（SSH 连接后由 pipeline 自动探测）
 	Log         *StepLogger
 	StartTime   time.Time
 }

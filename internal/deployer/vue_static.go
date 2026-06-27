@@ -8,7 +8,7 @@ import (
 	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/core"
-	"cicd/internal/remote"
+	"cicd/internal/remoteops"
 	"cicd/internal/transport"
 )
 
@@ -32,13 +32,11 @@ func (v *VueStatic) Build(ctx context.Context, dc *core.DeployContext) error {
 }
 
 func (v *VueStatic) Transfer(ctx context.Context, dc *core.DeployContext, ssh Host) error {
-	// 先传到暂存目录 target_dir.new，Deploy 阶段再原子切换，
-	// 避免传输中途失败留下"半新半旧"的目录。
+	rs := remoteops.New(dc.RemoteOS, ssh.Run)
 	stagingDir := v.project.Deploy.TargetDir + ".new"
 	dc.Log.Info(fmt.Sprintf("uploading %s → %s (staging)", v.project.Build.ArtifactDir, stagingDir))
-	if out, err := ssh.Run(fmt.Sprintf("rm -rf %s", remote.ShellSingleQuote(stagingDir))); err != nil {
-		return fmt.Errorf("clear stale staging: %w\n%s", err, out)
-	}
+	// 清理残留的暂存目录
+	rs.RemoveDir(stagingDir)
 	if err := transport.UploadDir(ssh, dc.Artifact, stagingDir); err != nil {
 		return fmt.Errorf("vue transfer: %w", err)
 	}
@@ -48,17 +46,19 @@ func (v *VueStatic) Transfer(ctx context.Context, dc *core.DeployContext, ssh Ho
 func (v *VueStatic) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	targetDir := v.project.Deploy.TargetDir
 	stagingDir := targetDir + ".new"
-	qTarget := remote.ShellSingleQuote(targetDir)
-	qStaging := remote.ShellSingleQuote(stagingDir)
-	qBak := remote.ShellSingleQuote(targetDir + ".bak")
-	// 原子切换：旧目录改名备份 → 暂存目录提升为正式目录（同分区 mv 为原子操作）
+	rs := remoteops.New(dc.RemoteOS, ssh.Run)
+
+	// 原子切换：旧目录改名备份 → 暂存目录提升为正式目录
 	dc.Log.Info(fmt.Sprintf("swapping %s → %s", stagingDir, targetDir))
-	swapOut, err := ssh.Run(fmt.Sprintf(
-		"if [ -d %s ]; then rm -rf %s; mv %s %s; fi; mv %s %s",
-		qTarget, qBak, qTarget, qBak, qStaging, qTarget))
-	if err != nil {
-		return fmt.Errorf("vue swap: %w\n%s", err, swapOut)
+	bakDir := targetDir + ".bak"
+	if rs.DirExists(targetDir) {
+		rs.RemoveDir(bakDir)
+		rs.MovePath(targetDir, bakDir)
 	}
+	if out, err := rs.MovePath(stagingDir, targetDir); err != nil {
+		return fmt.Errorf("vue swap: %w\n%s", err, out)
+	}
+
 	if v.project.Deploy.NginxReload {
 		reloadCmd := v.project.Deploy.NginxReloadCmd
 		if reloadCmd == "" {

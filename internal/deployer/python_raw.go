@@ -7,6 +7,7 @@ import (
 	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/core"
+	"cicd/internal/remoteops"
 	"cicd/internal/transport"
 )
 
@@ -48,12 +49,17 @@ func (p *PythonRaw) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host
 		}
 	}
 
-	// start 新进程（后台执行，避免 SSH 会话挂起，见 remote.RunDetached）
+	// start 新进程（后台执行，避免 SSH 会话挂起，见 remoteops.RunDetached）
 	if p.project.Deploy.StartCmd != "" {
 		dc.Log.Info("starting new process")
-		fullCmd := fmt.Sprintf("cd %s && %s", targetDir, p.project.Deploy.StartCmd)
+		rs := remoteops.New(dc.RemoteOS, ssh.Run)
+		cdPrefix := "cd"
+		if !rs.IsLinux() {
+			cdPrefix = "cd /d"
+		}
+		fullCmd := fmt.Sprintf("%s %s && %s", cdPrefix, targetDir, p.project.Deploy.StartCmd)
 		logPath := fmt.Sprintf("%s/deploy-app.log", targetDir)
-		out, err := ssh.RunDetached(fullCmd, logPath)
+		out, err := rs.RunDetached(fullCmd, logPath)
 		if err != nil {
 			return fmt.Errorf("python raw start: %w\n%s", err, out)
 		}

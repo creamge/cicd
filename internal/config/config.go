@@ -64,8 +64,8 @@ func Validate(cfg *Config) error {
 		if proj.Type == "" {
 			return fmt.Errorf("project %s: missing type", name)
 		}
-		if proj.GitHub.Token == "" && cfg.GitHub.Token == "" {
-			return fmt.Errorf("project %s: no github token (neither project nor global)", name)
+		if proj.GitHub.Token == "" && cfg.GitHub.Token == "" && proj.LocalPath == "" {
+			return fmt.Errorf("project %s: no github token or local_path set", name)
 		}
 		if proj.Server == "" {
 			return fmt.Errorf("project %s: missing server reference", name)
@@ -96,6 +96,15 @@ func Validate(cfg *Config) error {
 			}
 			if proj.Build.ImageName == "" {
 				return fmt.Errorf("project %s: docker mode requires build.image_name", name)
+			}
+		}
+		// 反向代理配置校验
+		if rp := proj.Deploy.ReverseProxy; rp != nil {
+			if rp.Type != "nginx" && rp.Type != "caddy" {
+				return fmt.Errorf("project %s: reverse_proxy.type must be 'nginx' or 'caddy', got %q", name, rp.Type)
+			}
+			if rp.Domain == "" {
+				return fmt.Errorf("project %s: reverse_proxy.domain is required", name)
 			}
 		}
 	}

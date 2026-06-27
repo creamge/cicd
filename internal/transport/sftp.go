@@ -20,8 +20,8 @@ func UploadFile(sshClient remote.SSHConnProvider, localPath, remotePath string) 
 	}
 	defer sftpClient.Close()
 
-	// 确保远端目录存在
-	remoteDir := filepath.Dir(remotePath)
+	// 确保远端目录存在（remoteDir 是远端 Linux 路径，必须用正斜杠）
+	remoteDir := filepath.ToSlash(filepath.Dir(remotePath))
 	if err := sftpClient.MkdirAll(remoteDir); err != nil {
 		return fmt.Errorf("mkdir remote %s: %w", remoteDir, err)
 	}

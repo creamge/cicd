@@ -52,9 +52,10 @@ func (j *JavaDocker) Deploy(ctx context.Context, dc *core.DeployContext, ssh Hos
 	imageName := j.project.Build.ImageName
 	qName := remote.ShellSingleQuote(containerName)
 
-	// stop + rm 旧容器
+	// stop + rm 旧容器（分开执行避免 shell 分隔符差异）
 	dc.Log.Info(fmt.Sprintf("stopping old container %s", containerName))
-	ssh.Run(fmt.Sprintf("docker stop %s 2>/dev/null; docker rm %s 2>/dev/null; true", qName, qName))
+	ssh.Run(fmt.Sprintf("docker stop %s", qName))
+	ssh.Run(fmt.Sprintf("docker rm %s", qName))
 
 	// docker run
 	runCmd := buildDockerRunCmd(containerName, imageName, j.project.Deploy)

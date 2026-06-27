@@ -34,6 +34,10 @@ projects:
     deploy:
       target_dir: "/usr/share/nginx/html/vue-admin"
       nginx_reload: true
+      # Nginx 静态站点：监听 admin.example.com → /usr/share/nginx/html/vue-admin
+      reverse_proxy:
+        type: "nginx"
+        domain: "admin.example.com"
     health_check:
       url: "http://192.168.1.100/vue-admin/"
       initial_delay: 2s
@@ -54,6 +58,11 @@ projects:
       target_dir: "/opt/apps/java-api"
       start_cmd: "nohup java -jar api.jar --spring.profiles.active=prod &"
       stop_cmd: "pkill -f 'api.jar'"
+      # Nginx 反向代理：监听 api.example.com → localhost:8080
+      reverse_proxy:
+        type: "nginx"
+        domain: "api.example.com"
+        backend_port: 8080
     health_check:
       url: "http://192.168.1.100:8080/actuator/health"
       initial_delay: 15s
@@ -76,6 +85,11 @@ projects:
       container_name: "java-api"
       ports: ["8080:8080"]
       env: ["SPRING_PROFILES_ACTIVE=staging"]
+      # Caddy 反向代理（Caddy 自动管理 Let's Encrypt SSL）
+      reverse_proxy:
+        type: "caddy"
+        domain: "api.staging.example.com"
+        backend_port: 8080
     health_check:
       url: "http://staging.example.com:8080/actuator/health"
       initial_delay: 15s
@@ -115,3 +129,20 @@ projects:
       target_dir: "/opt/apps/python-script"
       start_cmd: "nohup python main.py &"
       stop_cmd: "pkill -f 'python main.py'"
+
+  # 本地项目示例（与 github 源二选一）
+  local-vue-app:
+    type: "vue"
+    local_path: "/home/user/projects/my-vue-app"
+    build:
+      command: "npm install && npm run build"
+      artifact_dir: "dist"
+    server: "prod-server"
+    deploy:
+      target_dir: "/usr/share/nginx/html/local-vue"
+      nginx_reload: true
+    health_check:
+      url: "http://192.168.1.100/local-vue/"
+      initial_delay: 2s
+      interval: 2s
+      timeout: 30s

@@ -65,6 +65,19 @@ func NewClient(server config.Server) (*SSHClient, error) {
 		return nil, fmt.Errorf("ssh dial %s: %w", addr, err)
 	}
 
+	// 启动 SSH 心跳保活：每 15 秒发送一次 keepalive 请求，
+	// 防止大文件传输过程中连接被防火墙/路由器超时断开。
+	go func() {
+		ticker := time.NewTicker(15 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+			if err != nil {
+				return
+			}
+		}
+	}()
+
 	return &SSHClient{client: client}, nil
 }
 
@@ -91,14 +104,30 @@ func (c *SSHClient) Run(cmd string) (string, error) {
 // 关键：后台进程必须重定向 stdin/stdout/stderr 并脱离会话，否则 session.Run()
 // 会一直等待 stdio pipe 关闭而永久阻塞（典型场景：start_cmd 的 "nohup ... &"）。
 // cmd 末尾的 '&' 会被自动裁掉；logPath 为空时默认 /tmp/deploy-bg.log。
+// 当 osType 为 "windows" 时使用 start /B 方式后台执行。
 func (c *SSHClient) RunDetached(cmd, logPath string) (string, error) {
 	cmd = strings.TrimSpace(strings.TrimRight(strings.TrimSpace(cmd), "&"))
 	if logPath == "" {
 		logPath = "/tmp/deploy-bg.log"
 	}
-	// nohup + 重定向三端 + 后台：父 shell 命令立即返回，session.Run 不阻塞
-	script := fmt.Sprintf("nohup sh -c %s </dev/null >>%s 2>&1 &", ShellSingleQuote(cmd), ShellSingleQuote(logPath))
-	return c.Run(script)
+
+	// 通过 uname 检测 OS（简单判断：有 uname → Linux，没有 → 尝试 Windows）
+	isLinux := true
+	if _, err := c.Run("uname -s 2>/dev/null"); err != nil {
+		isLinux = false
+	}
+
+	if isLinux {
+		// nohup + 重定向三端 + 后台：父 shell 命令立即返回，session.Run 不阻塞
+		script := fmt.Sprintf("nohup sh -c %s </dev/null >>%s 2>&1 &", ShellSingleQuote(cmd), ShellSingleQuote(logPath))
+		return c.Run(script)
+	}
+
+	// Windows: start /B 后台执行
+	if logPath == "/tmp/deploy-bg.log" {
+		logPath = "NUL"
+	}
+	return c.Run(fmt.Sprintf("start /B cmd /c %s > %s 2>&1", cmd, logPath))
 }
 
 // ShellSingleQuote 用单引号包裹字符串并转义内部单引号（安全拼接到远端 shell 命令）。
@@ -129,6 +158,26 @@ func (c *SSHClient) Close() error {
 // GetClient 返回底层 ssh.Client（供 SFTP 等使用）
 func (c *SSHClient) GetClient() *ssh.Client {
 	return c.client
+}
+
+// DetectOS 探测远端操作系统。返回 "linux" 或 "windows"。
+// 优先执行 uname -s 判断 Linux，再执行 ver 判断 Windows。
+// 探测失败时默认返回 "linux"。
+func DetectOS(run func(string) (string, error)) string {
+	// 尝试 Linux
+	if out, err := run("uname -s 2>/dev/null"); err == nil {
+		s := strings.TrimSpace(out)
+		if s != "" {
+			return "linux"
+		}
+	}
+	// 尝试 Windows
+	if out, err := run("ver 2>nul"); err == nil {
+		if strings.Contains(out, "Windows") {
+			return "windows"
+		}
+	}
+	return "linux"
 }
 
 // expandHome 展开 ~ 到 home 目录

@@ -36,6 +36,7 @@ type Server struct {
 type Project struct {
 	Type        string        `yaml:"type"`
 	GitHub      GitHubConfig  `yaml:"github"`
+	LocalPath   string        `yaml:"local_path"`   // 本地项目路径（与 github 二选一）
 	Build       BuildConfig   `yaml:"build"`
 	Server      string        `yaml:"server"`
 	Deploy      DeployConfig  `yaml:"deploy"`
@@ -53,15 +54,25 @@ type BuildConfig struct {
 
 // DeployConfig 部署配置
 type DeployConfig struct {
-	Mode           string   `yaml:"mode"`
-	TargetDir      string   `yaml:"target_dir"`
-	NginxReload    bool     `yaml:"nginx_reload"`
-	NginxReloadCmd string   `yaml:"nginx_reload_cmd"` // 自定义 reload 命令，默认 "nginx -s reload"（常需 sudo，见 docs/usage.md）
-	StartCmd       string   `yaml:"start_cmd"`
-	StopCmd        string   `yaml:"stop_cmd"`
-	ContainerName  string   `yaml:"container_name"`
-	Ports          []string `yaml:"ports"`
-	Env            []string `yaml:"env"`
+	Mode           string              `yaml:"mode"`
+	TargetDir      string              `yaml:"target_dir"`
+	NginxReload    bool                `yaml:"nginx_reload"`
+	NginxReloadCmd string              `yaml:"nginx_reload_cmd"` // 自定义 reload 命令，默认 "nginx -s reload"（常需 sudo，见 docs/usage.md）
+	StartCmd       string              `yaml:"start_cmd"`
+	StopCmd        string              `yaml:"stop_cmd"`
+	ContainerName  string              `yaml:"container_name"`
+	Ports          []string            `yaml:"ports"`
+	Env            []string            `yaml:"env"`
+	ReverseProxy   *ReverseProxyConfig `yaml:"reverse_proxy,omitempty"` // 自动配置 Nginx/Caddy 反向代理或静态站点
+}
+
+// ReverseProxyConfig 反向代理 / 静态站点配置
+type ReverseProxyConfig struct {
+	Type        string `yaml:"type"`         // "nginx" 或 "caddy"
+	Domain      string `yaml:"domain"`       // 域名（server_name）
+	BackendPort int    `yaml:"backend_port"` // 后端端口（>0 = 反向代理；0/省略 = 静态站点）
+	ConfigDir   string `yaml:"config_dir"`   // 可选：自定义远端配置目录（覆盖自动探测）
+	Required    *bool  `yaml:"required"`     // nil/false = 仅警告继续；true = 失败终止部署（默认 true）
 }
 
 // Duration 包装 time.Duration，使其能从 YAML 的 "30s"/"2m"/"1h" 等字符串解析。

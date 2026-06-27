@@ -51,7 +51,8 @@ func (p *PythonDocker) Deploy(ctx context.Context, dc *core.DeployContext, ssh H
 	qName := remote.ShellSingleQuote(containerName)
 
 	dc.Log.Info(fmt.Sprintf("stopping old container %s", containerName))
-	ssh.Run(fmt.Sprintf("docker stop %s 2>/dev/null; docker rm %s 2>/dev/null; true", qName, qName))
+	ssh.Run(fmt.Sprintf("docker stop %s", qName))
+	ssh.Run(fmt.Sprintf("docker rm %s", qName))
 
 	runCmd := buildDockerRunCmd(containerName, imageName, p.project.Deploy)
 	dc.Log.Info(fmt.Sprintf("docker run: %s", runCmd))

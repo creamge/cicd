@@ -8,7 +8,7 @@ import (
 	"cicd/internal/builder"
 	"cicd/internal/config"
 	"cicd/internal/core"
-	"cicd/internal/remote"
+	"cicd/internal/remoteops"
 	"cicd/internal/transport"
 )
 
@@ -34,6 +34,15 @@ func (j *JavaJar) Transfer(ctx context.Context, dc *core.DeployContext, ssh Host
 	targetDir := j.project.Deploy.TargetDir
 	artifactName := filepath.Base(dc.Artifact)
 	remotePath := fmt.Sprintf("%s/%s", targetDir, artifactName)
+	rs := remoteops.New(dc.RemoteOS, ssh.Run)
+
+	// 备份旧 jar（在上传前执行，避免新文件被备份覆盖）
+	bakPath := fmt.Sprintf("%s/%s", targetDir, artifactName+".bak")
+	if rs.FileExists(remotePath) {
+		dc.Log.Info(fmt.Sprintf("backing up old %s", artifactName))
+		rs.RemoveDir(bakPath) // 清理上次备份
+		rs.MovePath(remotePath, bakPath)
+	}
 
 	dc.Log.Info(fmt.Sprintf("uploading %s → %s", artifactName, remotePath))
 	if err := transport.UploadFile(ssh, dc.Artifact, remotePath); err != nil {
@@ -44,15 +53,7 @@ func (j *JavaJar) Transfer(ctx context.Context, dc *core.DeployContext, ssh Host
 
 func (j *JavaJar) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host) error {
 	targetDir := j.project.Deploy.TargetDir
-	artifactName := filepath.Base(j.project.Build.ArtifactFile)
-	qTarget := remote.ShellSingleQuote(targetDir)
-	qArtifact := remote.ShellSingleQuote(artifactName)
-	qBak := remote.ShellSingleQuote(artifactName + ".bak")
-
-	// 备份旧 jar
-	dc.Log.Info(fmt.Sprintf("backing up old %s", artifactName))
-	ssh.Run(fmt.Sprintf("test -f %s/%s && mv %s/%s %s/%s || true",
-		qTarget, qArtifact, qTarget, qArtifact, qTarget, qBak))
+	rs := remoteops.New(dc.RemoteOS, ssh.Run)
 
 	// stop 旧进程
 	if j.project.Deploy.StopCmd != "" {
@@ -62,12 +63,16 @@ func (j *JavaJar) Deploy(ctx context.Context, dc *core.DeployContext, ssh Host) 
 		}
 	}
 
-	// start 新进程（后台执行，避免 SSH 会话挂起，见 remote.RunDetached）
+	// start 新进程（后台执行，避免 SSH 会话挂起）
 	if j.project.Deploy.StartCmd != "" {
 		dc.Log.Info("starting new process")
-		fullCmd := fmt.Sprintf("cd %s && %s", targetDir, j.project.Deploy.StartCmd)
+		cdPrefix := "cd"
+		if !rs.IsLinux() {
+			cdPrefix = "cd /d"
+		}
+		fullCmd := fmt.Sprintf("%s %s && %s", cdPrefix, targetDir, j.project.Deploy.StartCmd)
 		logPath := fmt.Sprintf("%s/deploy-app.log", targetDir)
-		out, err := ssh.RunDetached(fullCmd, logPath)
+		out, err := rs.RunDetached(fullCmd, logPath)
 		if err != nil {
 			return fmt.Errorf("java jar start: %w\n%s", err, out)
 		}
